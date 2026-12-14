@@ -4,8 +4,12 @@ Deploy alongside bot.py on Railway.
 Access from phone/browser at your Railway public URL.
 """
 from flask import Flask, jsonify, render_template_string
-import sqlite3, json, os
+import sqlite3, json, os, time
 from datetime import date, timedelta, datetime
+try:
+    import yfinance as yf
+except Exception:
+    yf = None
 
 app = Flask(__name__)
 DB = os.environ.get("DB_PATH", "trades.db")
@@ -19,6 +23,35 @@ def db():
 def week_start():
     today = date.today()
     return (today - timedelta(days=today.weekday())).isoformat()
+
+# ── MARKET REGIME (mirrors the bot's entry gate: Nifty 50 vs its 50-DMA) ──────
+REGIME_MA = 50
+_REGIME = {"ts": 0.0, "on": None, "detail": "fetching"}
+
+def market_regime():
+    """Same rule the bot uses to gate new entries. Cached ~1h; shown as a badge."""
+    now = time.time()
+    if _REGIME["on"] is not None and now - _REGIME["ts"] < 3600:
+        return _REGIME
+    if yf is not None:
+        try:
+            for tk in ("^NSEI", "^CRSLDX", "^BSESN"):
+                idx = yf.Ticker(tk).history(period="1y", interval="1d",
+                                            timeout=8, auto_adjust=True)
+                if idx is not None and len(idx) >= REGIME_MA + 1:
+                    closes = idx["Close"]
+                    sma  = float(closes.rolling(REGIME_MA).mean().iloc[-1])
+                    last = float(closes.iloc[-1])
+                    _REGIME.update(ts=now, on=bool(last > sma),
+                                   detail="%s %.0f vs %dDMA %.0f"
+                                          % (tk, last, REGIME_MA, sma))
+                    return _REGIME
+        except Exception:
+            pass
+    _REGIME["ts"] = now
+    if _REGIME["on"] is None:
+        _REGIME["detail"] = "unavailable"
+    return _REGIME
 
 # ── API ENDPOINTS (used by dashboard JS) ─────────────────────────────────────
 
@@ -76,7 +109,8 @@ def status():
         "scan_efficiency": {"total": scans_total, "skipped": scans_skipped, "pct": skip_pct},
         "cost": {"haiku_tokens": haiku_tok, "sonnet_tokens": sonnet_tok, "est_usd": round(est_cost_usd,4)},
         "server_time": datetime.now().strftime("%H:%M:%S"),
-        "capital": 100000
+        "capital": 100000,
+        "regime": market_regime(),
     })
 
 # ── MAIN HTML DASHBOARD ───────────────────────────────────────────────────────
@@ -146,6 +180,7 @@ body{background:#080b0f;color:#a8b4c0;font-family:'IBM Plex Mono',monospace;font
   <div class="logo">◈ CLAUDEBOT · LIVE</div>
   <div class="bar-meta">
     <span><span class="dot"></span><span id="mode">PAPER MODE</span></span>
+    <span id="regime" title="Market regime gate (Nifty vs 50-DMA)">MARKET —</span>
     <span id="server-time">--:--:--</span>
     <span id="refresh-label">refreshing…</span>
   </div>
@@ -156,7 +191,7 @@ body{background:#080b0f;color:#a8b4c0;font-family:'IBM Plex Mono',monospace;font
   <div class="met"><div class="met-l">Week P&L</div><div class="met-v" id="m-pnl">—</div><div class="met-s" id="m-pnl-s">—</div></div>
   <div class="met"><div class="met-l">Win Rate</div><div class="met-v" id="m-wr">—</div><div class="met-s" id="m-wr-s">—</div></div>
   <div class="met"><div class="met-l">Risk Used</div><div class="met-v a" id="m-risk">—</div><div class="met-s" id="m-risk-s">—</div></div>
-  <div class="met"><div class="met-l">Open Trades</div><div class="met-v a" id="m-open">—</div><div class="met-s">max 3</div></div>
+  <div class="met"><div class="met-l">Open Trades</div><div class="met-v a" id="m-open">—</div><div class="met-s">max 5</div></div>
   <div class="met"><div class="met-l">API Cost (week)</div><div class="met-v" id="m-cost">—</div><div class="met-s" id="m-cost-s">—</div></div>
 </div>
 
@@ -220,6 +255,14 @@ async function refresh() {
 
     document.getElementById('server-time').textContent = d.server_time;
     document.getElementById('refresh-label').textContent = 'live · 10s';
+
+    // Market regime badge (mirrors the bot's entry gate)
+    const rg = d.regime || {};
+    const rgEl = document.getElementById('regime');
+    if (rg.on === true)       { rgEl.textContent = 'MARKET: RISK-ON';  rgEl.style.color = '#00e676'; }
+    else if (rg.on === false) { rgEl.textContent = 'MARKET: RISK-OFF · new entries paused'; rgEl.style.color = '#ff5252'; }
+    else                      { rgEl.textContent = 'MARKET —';      rgEl.style.color = '#3a5060'; }
+    if (rg.detail) rgEl.title = rg.detail;
 
     // Metrics
     const port = CAPITAL + s.pnl;
