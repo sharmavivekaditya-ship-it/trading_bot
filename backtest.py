@@ -187,7 +187,7 @@ def monthly_rsi_aligned(df):
 # ── BACKTEST ENGINES ──────────────────────────────────────────────────────────
 def backtest_strategy(data, ind, strategy="discount", params=None,
                       date_from=None, date_to=None, exit_mode="atr",
-                      trail_mode="none"):
+                      trail_mode="none", use_target=True):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -244,7 +244,7 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                 # If the (possibly trailed) stop is above entry, this is a WIN
                 reason = "TRAIL_STOP" if p["sl"] > entry else "HARD_STOP"
                 exit_px = p["sl"]
-            elif hi >= p["target"]:
+            elif use_target and hi >= p["target"]:
                 reason, exit_px = "TARGET_HIT", p["target"]
             else:
                 dr = ind[sym]["drsi"][i] if i < len(ind[sym]["drsi"]) else np.nan
@@ -562,5 +562,118 @@ def main():
     print("  - Even an out-of-sample win = 'not falsified', not 'proven'. Paper-trade next.")
 
 
+def _load_or_fetch(cache="bt_cache.pkl", force=False):
+    """Fetch the universe once and cache to disk so re-runs are instant."""
+    import pickle, os
+    if (not force) and os.path.exists(cache):
+        try:
+            data = pickle.load(open(cache, "rb"))
+            print(f"Loaded {len(data)} symbols from cache ({cache}). "
+                  f"Pass 'fresh' to refetch.")
+            return data
+        except Exception as e:
+            print(f"Cache load failed ({e}) - refetching.")
+    universe = get_universe()
+    print(f"Fetching {len(universe)} symbols (several minutes)...")
+    data = {}
+    for k, sym in enumerate(universe):
+        df = fetch(sym)
+        if df is not None and len(df) > 260:
+            data[sym] = df
+        if (k + 1) % 25 == 0:
+            print(f"  ...{k+1}/{len(universe)} ({len(data)} usable)")
+        time.sleep(0.25)
+    try:
+        pickle.dump(data, open(cache, "wb"))
+        print(f"Cached {len(data)} symbols to {cache}.")
+    except Exception as e:
+        print(f"Cache write failed ({e}).")
+    return data
+
+
+def _rstats(closed):
+    """Big-winner capture stats. R = RISK_PER_TRADE (~Rs.800 risked/trade)."""
+    if not closed:
+        return {}
+    pnls = np.array([t["pnl"] for t in closed])
+    rmult = pnls / RISK_PER_TRADE
+    wins = pnls[pnls > 0]
+    return {
+        "max_win": float(pnls.max()),
+        "max_R": float(rmult.max()),
+        "n_ge_3R": int((rmult >= 3).sum()),
+        "n_ge_5R": int((rmult >= 5).sum()),
+        "n_target": sum(1 for t in closed if t["reason"] == "TARGET_HIT"),
+    }
+
+
+def trail_focus():
+    """Focused out-of-sample test of letting winners run vs the static target.
+    Run: python3 backtest.py trail   (add 'fresh' to force a refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators...")
+    ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    print(f"Out-of-sample: {split.date()} -> {all_dates[-1].date()}  "
+          f"({len(data)} symbols)\n")
+
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    modes = [
+        ("STATIC target 2.5R (current live logic)", "none",      True),
+        ("Breakeven stop + target",                 "breakeven", True),
+        ("Trail 1xATR + target",                    "trail",     True),
+        ("Chandelier 2xATR + target",               "atr_trail", True),
+        ("Trail 1xATR, NO target (ride)",           "trail",     False),
+        ("Chandelier 2xATR, NO target (ride)",      "atr_trail", False),
+    ]
+    rows = []
+    for label, tm, ut in modes:
+        closed, eq = backtest_strategy(data, ind, "discount", P,
+                                       date_from=split, exit_mode="atr",
+                                       trail_mode=tm, use_target=ut)
+        m = metrics(closed, eq); rs = _rstats(closed)
+        rows.append((label, m, rs))
+        report(label, closed, eq)
+        if rs:
+            print(f"  Biggest winner    : Rs.{rs['max_win']:,.0f} "
+                  f"({rs['max_R']:.1f}R)   winners>=3R: {rs['n_ge_3R']}  "
+                  f">=5R: {rs['n_ge_5R']}  (open runners not counted here)")
+
+    print(f"\n{'='*74}\nTRAIL / RIDE COMPARISON - out-of-sample\n{'='*74}")
+    print(f"  {'mode':43s} {'PF':>5} {'win%':>5} {'ret%':>7} "
+          f"{'maxDD':>6} {'maxR':>5} {'>=5R':>4}")
+    for label, m, rs in rows:
+        if not m:
+            print(f"  {label:43s}   (no closed trades)"); continue
+        print(f"  {label:43s} {m['pf']:>5.2f} {m['win_rate']:>5.1f} "
+              f"{m['ret_pct']:>+7.1f} {m['max_dd']:>6.1f} "
+              f"{rs.get('max_R',0):>5.1f} {rs.get('n_ge_5R',0):>4}")
+
+    base = rows[0][1]
+    print(f"\n{'='*74}\nVERDICT\n{'='*74}")
+    if base:
+        best = max((r for r in rows if r[1]), key=lambda r: r[1]["pf"])
+        print(f"  Static baseline : PF {base['pf']:.2f}, ret {base['ret_pct']:+.1f}%, "
+              f"maxDD {base['max_dd']:.1f}%")
+        print(f"  Best by PF      : '{best[0]}' PF {best[1]['pf']:.2f}, "
+              f"ret {best[1]['ret_pct']:+.1f}%, maxDD {best[1]['max_dd']:.1f}%")
+        if best[0] != rows[0][0] and best[1]["pf"] > base["pf"] * 1.05:
+            print("  -> A trailing/ride mode beat static out-of-sample. "
+                  "Candidate to adopt (paper-trade first).")
+        else:
+            print("  -> Static target still wins or ties. Letting winners run did "
+                  "NOT improve risk-adjusted return here.")
+    print("\n  Caveats: daily-bar fills; 0.3% round-trip cost; survivorship-biased "
+          "(current Nifty 500); one mostly-bullish regime. PF/win% count CLOSED "
+          "trades only - open runners show up in ret% via mark-to-market.")
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "trail":
+        trail_focus()
+    else:
+        main()

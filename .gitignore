@@ -13,3 +13,5 @@ venv/
 *.sqlite3
 
 .DS_Store
+
+bt_cache.pkl
