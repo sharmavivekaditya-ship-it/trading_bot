@@ -417,17 +417,8 @@ def report(name, closed, equity_curve):
 
 def main():
     import itertools
-    universe = get_universe()
-    print(f"Fetching {len(universe)} symbols (this takes several minutes)...")
-    data = {}
-    for k, sym in enumerate(universe):
-        df = fetch(sym)
-        if df is not None and len(df) > 260:
-            data[sym] = df
-        if (k + 1) % 25 == 0:
-            print(f"  ...{k+1}/{len(universe)} fetched ({len(data)} usable)")
-        time.sleep(0.25)
-    print(f"\nUsable symbols: {len(data)}/{len(universe)}")
+    data = _load_or_fetch()
+    print(f"\nUsable symbols: {len(data)}")
     if len(data) < 30:
         print("Not enough data — aborting.")
         sys.exit(1)
