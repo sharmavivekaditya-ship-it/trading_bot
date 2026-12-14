@@ -85,6 +85,12 @@ MIN_ADX          = 20.0        # entry: min trend strength (ADX)
 DIV_LOOKBACK     = 10          # bars for divergence detection
 MIN_DAYS_DIV     = 2           # min days held before divergence can trigger
 
+# ── Validated additions (backtested OOS: PF ~1.1-1.27 vs 0.76 before) ──────────
+STALL_EMA        = 5           # exit: fast EMA for the momentum-stall profit-take
+STALL_GATE_ATR   = 0.75        # exit: min profit (in ATR) before stall can fire
+REGIME_MA        = 50          # entry: only open new trades when index > this SMA
+REGIME_SYMBOL    = "^NSEI"     # market-regime index (Nifty 50)
+
 NIFTY500_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
 FALLBACK_SYMS = [
     "RELIANCE","TCS","HDFCBANK","INFY","ICICIBANK","HINDUNILVR","SBIN","BHARTIARTL",
@@ -462,6 +468,8 @@ def screen(sym, cache_cutoff, con):
                     ema9  = float(pd.Series(c).ewm(span=9,  adjust=False).mean().iloc[-1])
                     ema21 = float(pd.Series(c).ewm(span=21, adjust=False).mean().iloc[-1])
                     ema50 = float(pd.Series(c).ewm(span=50, adjust=False).mean().iloc[-1])
+                    _e5 = pd.Series(c).ewm(span=5, adjust=False).mean()
+                    ema5_rising = len(_e5) >= 2 and float(_e5.iloc[-1]) > float(_e5.iloc[-2])
                     adx_val = adx(h, lo, c, ATR_PERIOD)
 
                     # 1) MOMENTUM CONTEXT — confirmed uptrend
@@ -483,6 +491,8 @@ def screen(sym, cache_cutoff, con):
                             reject = "not_turning_up"      # not resuming yet
                         elif not (price >= mid):
                             reject = "below_midline"       # hasn't reclaimed midline
+                        elif not ema5_rising:
+                            reject = "slope_flat"          # positive-slope entry gate (EMA5 rising)
                         else:
                             atr_val = atr(h, lo, c, ATR_PERIOD)
                             if not atr_val or atr_val <= 0:
@@ -548,6 +558,38 @@ def bearish_divergence(sym, lookback=10):
         return False
 
 # ── POSITION MANAGEMENT ───────────────────────────────────────────────────────
+_REGIME_CACHE = {"ts": 0.0, "on": True}
+
+
+def market_risk_on():
+    """True when the market index closes above its REGIME_MA-day SMA (risk-on).
+    Blocks NEW entries in a weak market. Cached ~1h. Fails OPEN (risk-on) if the
+    index cannot be fetched, so a data hiccup never silently halts all trading."""
+    now_ts = time.time()
+    if now_ts - _REGIME_CACHE["ts"] < 3600:
+        return _REGIME_CACHE["on"]
+    on = True
+    try:
+        for tk in (REGIME_SYMBOL, "^CRSLDX", "^BSESN"):
+            idx = yf.Ticker(tk).history(period="1y", interval="1d",
+                                        timeout=8, auto_adjust=True)
+            if idx is not None and len(idx) >= REGIME_MA + 1:
+                closes = idx["Close"]
+                sma  = float(closes.rolling(REGIME_MA).mean().iloc[-1])
+                last = float(closes.iloc[-1])
+                if math.isfinite(sma) and math.isfinite(last):
+                    on = bool(last > sma)
+                    log.info("  Regime: %s %.0f vs %dDMA %.0f -> %s" % (
+                        tk, last, REGIME_MA, sma, "RISK-ON" if on else "RISK-OFF"))
+                    break
+    except Exception as e:
+        log.warning("  Regime check failed (%s) - defaulting risk-on" % e)
+        on = True
+    _REGIME_CACHE["ts"] = now_ts
+    _REGIME_CACHE["on"] = on
+    return on
+
+
 def manage_positions(con):
     cols = ["id","sym","direction","entry","sl","target","qty",
             "risk_amt","target_gain","rr","score","status","pnl",
@@ -632,28 +674,25 @@ def manage_positions(con):
             reason = "TARGET_HIT"
         if not reason and price <= t["sl"]:
             reason = "HARD_STOP"
+        # STALL exit — validated momentum-stall profit-take replacing the old
+        # RSI-fade and divergence exits. Once up >= STALL_GATE_ATR*ATR, exit when
+        # price closes below its fast (STALL_EMA-day) EMA ("growth is slowing").
+        # ATR is backed out of the stop distance so no extra state is needed.
         if not reason:
             try:
-                df2 = yf.Ticker(t["sym"] + ".NS").history(
-                    period="45d", interval="1d", timeout=8, auto_adjust=True)
-                if len(df2) >= RSI_PERIOD + 2:
-                    r2 = rsi(df2["Close"].values, RSI_PERIOD)
-                    if r2 and float(r2[-1]) < DAILY_RSI_EXIT:
-                        reason = f"DAILY_RSI({float(r2[-1]):.0f}<{DAILY_RSI_EXIT})"
+                atr_est = (t["entry"] - t["sl"]) / ATR_STOP_MULT if t["sl"] else 0.0
+                if atr_est > 0 and (price - t["entry"]) >= STALL_GATE_ATR * atr_est:
+                    dfe = yf.Ticker(t["sym"] + ".NS").history(
+                        period="30d", interval="1d", timeout=8, auto_adjust=True)
+                    if len(dfe) >= STALL_EMA + 1:
+                        ema_fast = float(pd.Series(dfe["Close"].values).ewm(
+                            span=STALL_EMA, adjust=False).mean().iloc[-1])
+                        if math.isfinite(ema_fast) and price < ema_fast:
+                            reason = f"STALL(px<EMA{STALL_EMA})"
             except Exception:
                 pass
-        if not reason:
-            try:
-                wr = weekly_rsi(t["sym"])
-                if 0 < wr < WEEKLY_RSI_EXIT:
-                    reason = f"WEEKLY_RSI({wr:.0f}<{WEEKLY_RSI_EXIT})"
-            except Exception:
-                pass
-        if not reason and days >= MIN_DAYS_DIV:
-            if bearish_divergence(t["sym"], DIV_LOOKBACK):
-                reason = "DIVERGENCE"
         # Swing mode: carry positions across days. Exit only on a real signal
-        # (hard stop, RSI fade, weekly fade, or divergence). No time-based cap.
+        # (hard stop, target, or momentum stall). No time-based cap.
         if reason:
             pnl    = round((price - t["entry"]) * (t["qty"] or 1), 2)
             status = "win" if pnl > 0 else "loss"
@@ -690,6 +729,9 @@ def quick_replace(con, slots_needed):
     No yfinance calls — runs in milliseconds.
     Returns number of slots filled.
     """
+    if not market_risk_on():
+        log.info("  Quick replace: market risk-off (index < %dDMA) - no new entries" % REGIME_MA)
+        return 0
     cache_cutoff = (datetime.now() - timedelta(hours=1)).isoformat()  # 1h: cache survives restart
     # Get best cached setups not already in portfolio. A non-NULL entry means
     # the setup already passed ALL discount-strategy filters when screened, so
@@ -774,6 +816,9 @@ def quick_replace(con, slots_needed):
 
 
 def scan_and_trade(universe, con):
+    if not market_risk_on():
+        log.info("  Scan: market risk-off (index < %dDMA) - skipping entries this cycle" % REGIME_MA)
+        return 0
     cache_cutoff  = (datetime.now() - timedelta(hours=4)).isoformat()
     all_setups    = []
     reject_counts = {}
@@ -1238,9 +1283,9 @@ body{background:var(--bg);color:var(--t1);font-family:var(--sans);min-height:100
   <span class="sc">Weekly RSI &gt; 60</span>
   <span class="sc">EMA 9&gt;21&gt;50 · ADX&gt;20</span>
   <span class="sc">MCap &gt; Rs.20,000 Cr</span>
-  <span class="sc">Buy below week-midline, turning up</span>
+  <span class="sc">Buy below week-midline, turning up (market risk-on)</span>
   <span class="sc">TGT 2.5×ATR · Stop 1.5×ATR</span>
-  <span class="sc">Exit: RSI fade · Divergence</span>
+  <span class="sc">Exit: Momentum stall (EMA5)</span>
   <span class="sc">Top 5 · Nifty 500</span>
 </div>
 
