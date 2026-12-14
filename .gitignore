@@ -15,3 +15,4 @@ venv/
 .DS_Store
 
 bt_cache.pkl
+regime_cache.pkl

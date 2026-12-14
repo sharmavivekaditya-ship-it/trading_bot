@@ -187,7 +187,9 @@ def monthly_rsi_aligned(df):
 # ── BACKTEST ENGINES ──────────────────────────────────────────────────────────
 def backtest_strategy(data, ind, strategy="discount", params=None,
                       date_from=None, date_to=None, exit_mode="atr",
-                      trail_mode="none", use_target=True):
+                      trail_mode="none", use_target=True,
+                      stall_exit=False, pos_slope_entry=False,
+                      market_regime=None):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -246,6 +248,13 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                 exit_px = p["sl"]
             elif use_target and hi >= p["target"]:
                 reason, exit_px = "TARGET_HIT", p["target"]
+            elif stall_exit:
+                # Momentum-stall profit-take: once up >=0.75xATR, exit when price
+                # loses the fast (5-day) EMA — "growth is slowing". No RSI exit here.
+                e5 = ind[sym]["ema5"][i] if i < len(ind[sym]["ema5"]) else np.nan
+                if (days_held >= 1 and (px - entry) >= 0.75 * a
+                        and not np.isnan(e5) and px < e5):
+                    reason, exit_px = "STALL", px
             else:
                 dr = ind[sym]["drsi"][i] if i < len(ind[sym]["drsi"]) else np.nan
                 wr = ind[sym]["wrsi"].iloc[i] if i < len(ind[sym]["wrsi"]) else np.nan
@@ -267,7 +276,11 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
 
         # 2) Entries
         slots = MAX_OPEN - len(open_pos)
-        if slots > 0:
+        if market_regime is None:
+            regime_ok = True
+        else:
+            regime_ok = market_regime.get((date.year, date.month, date.day), True)
+        if slots > 0 and regime_ok:
             candidates = []
             for sym, df in data.items():
                 if sym in open_pos or date not in ind[sym]["idx"]:
@@ -292,6 +305,10 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                     prev_close = c[i-1]
                     if not (prev_close < mid and price > prev_close and price >= mid):
                         continue
+                    if pos_slope_entry:
+                        e5s = ind[sym]["ema5"]
+                        if not (i >= 1 and e5s[i] > e5s[i-1]):
+                            continue
                     atr_val = atr_at(h, l, c, i, ATR_PERIOD)
                     if not atr_val or atr_val <= 0: continue
                     score = adx_at(h, l, c, i, ATR_PERIOD)
@@ -358,6 +375,7 @@ def build_indicators(data):
         prev_lo = wk_lo.shift(1).reindex(df.index, method="ffill")
         ind[sym] = {
             "close": c, "high": h, "low": l,
+            "ema5": pd.Series(c).ewm(span=5, adjust=False).mean().values,
             "drsi": rsi_series(c, 14),
             "wrsi": weekly_rsi_aligned(df),
             "mrsi": monthly_rsi_aligned(df),
@@ -663,8 +681,135 @@ def trail_focus():
           "trades only - open runners show up in ret% via mark-to-market.")
 
 
+def _market_regime(ma=50, cache="regime_cache.pkl", force=False):
+    """Risk-on map keyed by (y,m,d): True when the Nifty 50 index closes above its
+    `ma`-day SMA. Used to block NEW entries when the broad market is weak."""
+    import pickle, os
+    key = "nifty_ma%d" % ma
+    if (not force) and os.path.exists(cache):
+        try:
+            d = pickle.load(open(cache, "rb"))
+            if key in d:
+                print("Loaded market regime from cache (%s)." % cache)
+                return d[key]
+        except Exception:
+            pass
+    idx = None
+    for tk in ["^NSEI", "^CRSLDX", "^BSESN"]:
+        try:
+            kw = dict(period="%dy" % YEARS, interval="1d", auto_adjust=True, timeout=15)
+            df = (yf.Ticker(tk, session=SESSION).history(**kw) if SESSION
+                  else yf.Ticker(tk).history(**kw))
+            if df is not None and len(df) > ma + 20:
+                idx = df; print("Market index: %s (%d bars)" % (tk, len(df))); break
+        except Exception:
+            continue
+    if idx is None:
+        print("Could not fetch a market index - regime filter disabled for this run.")
+        return None
+    sma = idx["Close"].rolling(ma).mean()
+    regime = {}
+    for d in idx.index:
+        v = sma.loc[d]
+        if not np.isnan(v):
+            regime[(d.year, d.month, d.day)] = bool(idx["Close"].loc[d] > v)
+    try:
+        store = {}
+        if os.path.exists(cache):
+            try: store = pickle.load(open(cache, "rb"))
+            except Exception: store = {}
+        store[key] = regime
+        pickle.dump(store, open(cache, "wb"))
+    except Exception:
+        pass
+    return regime
+
+
+def stall_focus():
+    """Test stall exit + positive-slope entry + a market-regime filter, out of
+    sample. Run: python3 backtest.py stall   (add 'fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators...")
+    ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    print("Out-of-sample: %s -> %s  (%d symbols)" % (
+        split.date(), all_dates[-1].date(), len(data)))
+    regime = _market_regime(ma=50, force=force)
+    if regime is not None:
+        oos = [d for d in all_dates if d >= split]
+        on = sum(1 for d in oos if regime.get((d.year, d.month, d.day), True))
+        print("Regime (Nifty50 > 50DMA): risk-on %d/%d OOS days (%.0f%%)" % (
+            on, len(oos), 100.0 * on / max(1, len(oos))))
+    print()
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    configs = [
+        ("Baseline: current bot (no regime)",            False, False, False),
+        ("Stall + slope (best so far, no regime)",       True,  True,  False),
+        ("Stall + slope + regime (Nifty>50DMA)",         True,  True,  True),
+        ("Baseline + regime only",                       False, False, True),
+    ]
+    rows = []
+    for label, stall, slope, use_reg in configs:
+        mr = regime if use_reg else None
+        closed, eq = backtest_strategy(data, ind, "discount", P,
+                                       date_from=split, exit_mode="atr",
+                                       trail_mode="none", use_target=True,
+                                       stall_exit=stall, pos_slope_entry=slope,
+                                       market_regime=mr)
+        m = metrics(closed, eq); rs = _rstats(closed)
+        rows.append((label, m, rs))
+        report(label, closed, eq)
+        if rs:
+            print("  Biggest winner    : Rs.{:,} ({:.1f}R)".format(
+                int(rs["max_win"]), rs["max_R"]))
+    print()
+    print("=" * 80)
+    print("STALL / SLOPE / REGIME COMPARISON - out-of-sample")
+    print("=" * 80)
+    print("  %-44s %5s %5s %7s %6s %6s" % (
+        "config", "PF", "win%", "ret%", "maxDD", "trades"))
+    for label, m, rs in rows:
+        if not m:
+            print("  %-44s   (no trades)" % label); continue
+        print("  %-44s %5.2f %5.1f %+7.1f %6.1f %6d" % (
+            label, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+    print()
+    print("=" * 80)
+    print("VERDICT")
+    print("=" * 80)
+    base = rows[0][1]
+    if base:
+        best = max((r for r in rows if r[1]), key=lambda r: r[1]["pf"])
+        print("  Baseline (current)  : PF %.2f, ret %+.1f%%, win %.1f%%, maxDD %.1f%%" % (
+            base["pf"], base["ret_pct"], base["win_rate"], base["max_dd"]))
+        print("  Best config         : %s" % best[0])
+        print("                        PF %.2f, ret %+.1f%%, win %.1f%%, maxDD %.1f%%" % (
+            best[1]["pf"], best[1]["ret_pct"], best[1]["win_rate"], best[1]["max_dd"]))
+        if best[1]["pf"] >= 1.0:
+            print("  -> Best config is profitable out-of-sample (PF >= 1.0). Real candidate -")
+            print("     wire into the live bot and paper-forward before any real money.")
+        elif best[0] != rows[0][0] and best[1]["pf"] > base["pf"] * 1.05:
+            print("  -> Best config beat the baseline but is still PF < 1 (less-bad loser).")
+            print("     Keep iterating; do not go live yet.")
+        else:
+            print("  -> Nothing meaningfully beat the baseline out-of-sample. Likely intraday")
+            print("     edge - forward-test in paper instead of trusting this.")
+    print()
+    print("  Caveats: stall = price losing the 5-day EMA after +0.75xATR profit (daily-bar")
+    print("  proxy of your intraday feel; takes profits early but does NOT cut losers early).")
+    print("  Regime blocks NEW entries when Nifty50 < 50DMA. OOS window is mostly bullish, so")
+    print("  the regime filter may change little here - its value is in bear/chop not sampled.")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "trail":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "trail":
         trail_focus()
+    elif arg == "stall":
+        stall_focus()
     else:
         main()
