@@ -189,7 +189,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       date_from=None, date_to=None, exit_mode="atr",
                       trail_mode="none", use_target=True,
                       stall_exit=False, pos_slope_entry=False,
-                      market_regime=None):
+                      market_regime=None, stall_ema_key="ema5",
+                      stall_gate_atr=0.75):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -249,11 +250,12 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
             elif use_target and hi >= p["target"]:
                 reason, exit_px = "TARGET_HIT", p["target"]
             elif stall_exit:
-                # Momentum-stall profit-take: once up >=0.75xATR, exit when price
-                # loses the fast (5-day) EMA — "growth is slowing". No RSI exit here.
-                e5 = ind[sym]["ema5"][i] if i < len(ind[sym]["ema5"]) else np.nan
-                if (days_held >= 1 and (px - entry) >= 0.75 * a
-                        and not np.isnan(e5) and px < e5):
+                # Momentum-stall profit-take: once up >= gate*ATR, exit when price
+                # loses the fast EMA ("growth is slowing"). No RSI exit here.
+                efast = (ind[sym][stall_ema_key][i]
+                         if i < len(ind[sym][stall_ema_key]) else np.nan)
+                if (days_held >= 1 and (px - entry) >= stall_gate_atr * a
+                        and not np.isnan(efast) and px < efast):
                     reason, exit_px = "STALL", px
             else:
                 dr = ind[sym]["drsi"][i] if i < len(ind[sym]["drsi"]) else np.nan
@@ -375,7 +377,10 @@ def build_indicators(data):
         prev_lo = wk_lo.shift(1).reindex(df.index, method="ffill")
         ind[sym] = {
             "close": c, "high": h, "low": l,
+            "ema3": pd.Series(c).ewm(span=3, adjust=False).mean().values,
             "ema5": pd.Series(c).ewm(span=5, adjust=False).mean().values,
+            "ema8": pd.Series(c).ewm(span=8, adjust=False).mean().values,
+            "ema10": pd.Series(c).ewm(span=10, adjust=False).mean().values,
             "drsi": rsi_series(c, 14),
             "wrsi": weekly_rsi_aligned(df),
             "mrsi": monthly_rsi_aligned(df),
@@ -805,11 +810,117 @@ def stall_focus():
     print("  the regime filter may change little here - its value is in bear/chop not sampled.")
 
 
+def _fetch_index_close(cache="index_cache.pkl", force=False):
+    import pickle, os
+    if (not force) and os.path.exists(cache):
+        try:
+            sr = pickle.load(open(cache, "rb"))
+            print("Loaded index from cache (%s)." % cache); return sr
+        except Exception:
+            pass
+    for tk in ["^NSEI", "^CRSLDX", "^BSESN"]:
+        try:
+            kw = dict(period="%dy" % YEARS, interval="1d", auto_adjust=True, timeout=15)
+            df = (yf.Ticker(tk, session=SESSION).history(**kw) if SESSION
+                  else yf.Ticker(tk).history(**kw))
+            if df is not None and len(df) > 220:
+                print("Market index: %s (%d bars)" % (tk, len(df)))
+                sr = df["Close"]
+                try: pickle.dump(sr, open(cache, "wb"))
+                except Exception: pass
+                return sr
+        except Exception:
+            continue
+    print("Could not fetch a market index.")
+    return None
+
+
+def _regime_map(idx_close, ma):
+    sma = idx_close.rolling(ma).mean()
+    out = {}
+    for d in idx_close.index:
+        v = sma.loc[d]
+        if not np.isnan(v):
+            out[(d.year, d.month, d.day)] = bool(idx_close.loc[d] > v)
+    return out
+
+
+def robustness():
+    """Stress every knob we introduced, out-of-sample, to tell a real edge from a
+    lucky single setting. Run: python3 backtest.py robust  (add 'fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    print()
+    print("OOS %s -> %s, %d symbols" % (split.date(), all_dates[-1].date(), len(data)))
+
+    def run(stall=True, slope=True, ma=50, ema="ema5", gate=0.75):
+        mr = _regime_map(idx_close, ma) if (ma and idx_close is not None) else None
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=split, exit_mode="atr",
+            trail_mode="none", use_target=True, stall_exit=stall,
+            pos_slope_entry=slope, market_regime=mr,
+            stall_ema_key=ema, stall_gate_atr=gate)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-26s   (no trades)" % tag); return
+        print("  %-26s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print()
+    print("=" * 78)
+    print("1) REGIME MA SWEEP  (stall+slope on; is 50 special or does a band hold?)")
+    print("=" * 78)
+    for ma in [0, 30, 40, 50, 60, 100, 200]:
+        line("no regime" if ma == 0 else "Nifty > %dDMA" % ma, run(ma=ma))
+
+    print()
+    print("=" * 78)
+    print("2) STALL FAST-EMA SWEEP  (regime=50DMA, slope on)")
+    print("=" * 78)
+    for ema in ["ema3", "ema5", "ema8", "ema10"]:
+        line("stall on %s" % ema, run(ema=ema))
+
+    print()
+    print("=" * 78)
+    print("3) STALL PROFIT-GATE SWEEP  (regime=50DMA, slope on, EMA5)")
+    print("=" * 78)
+    for g in [0.5, 0.75, 1.0, 1.5]:
+        line("gate %.2fxATR" % g, run(gate=g))
+
+    print()
+    print("=" * 78)
+    print("4) COMPONENT CHECK  (regime=50DMA)")
+    print("=" * 78)
+    line("stall + slope", run(stall=True, slope=True))
+    line("stall only (no slope)", run(stall=True, slope=False))
+    line("slope only (no stall)", run(stall=False, slope=True))
+    line("neither (regime only)", run(stall=False, slope=False))
+
+    print()
+    print("=" * 78)
+    print("READ")
+    print("=" * 78)
+    print("  Robust = PF stays above ~1.0 across a BAND of settings, not one lucky cell.")
+    print("  If only a single MA/EMA/gate works and its neighbours fail, it is a fit - drop it.")
+    print("  ~60-100 trades per cell: wide error bars. Survivorship-biased, one regime.")
+
+
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if arg == "trail":
         trail_focus()
     elif arg == "stall":
         stall_focus()
+    elif arg == "robust":
+        robustness()
     else:
         main()

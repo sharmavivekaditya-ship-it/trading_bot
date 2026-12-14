@@ -16,3 +16,4 @@ venv/
 
 bt_cache.pkl
 regime_cache.pkl
+index_cache.pkl
