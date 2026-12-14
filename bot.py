@@ -571,16 +571,50 @@ def manage_positions(con):
             log.warning(f"  {t['sym']}: duplicate open row cancelled (kept the first)")
             continue
         seen_syms.add(t["sym"])
-        # Fetch live price
+        # Fetch live price. Use the 1-minute intraday feed as the authoritative
+        # source (the same feed the dashboard uses). The daily-bar feed was
+        # returning stale closes for some symbols and booking real winners at
+        # the wrong price, so it is now only a last resort.
+        price = None
         try:
-            hist = yf.Ticker(t["sym"] + ".NS").history(
-                period="5d", interval="1d", timeout=8, auto_adjust=True)
-            price = float(hist["Close"].iloc[-1]) if len(hist) > 0 else None
+            h1 = yf.Ticker(t["sym"] + ".NS").history(
+                period="1d", interval="1m", timeout=6, auto_adjust=True)
+            if h1 is not None and len(h1) > 0:
+                lp = float(h1["Close"].iloc[-1])
+                if math.isfinite(lp):
+                    price = lp
         except Exception:
             price = None
+        # Fallback 1: most recent screener-cache price (set during scans).
+        if price is None:
+            try:
+                cr = con.execute(
+                    "SELECT price FROM screener_cache WHERE sym=?", (t["sym"],)
+                ).fetchone()
+                if cr and cr[0] is not None and math.isfinite(float(cr[0])):
+                    price = float(cr[0])
+            except Exception:
+                price = None
+        # Fallback 2: daily close (last resort — known to go stale for some syms).
+        if price is None:
+            try:
+                hd = yf.Ticker(t["sym"] + ".NS").history(
+                    period="5d", interval="1d", timeout=8, auto_adjust=True)
+                if len(hd) > 0:
+                    dp = float(hd["Close"].iloc[-1])
+                    if math.isfinite(dp):
+                        price = dp
+            except Exception:
+                price = None
         # Backstop: never act on a missing or nan price (stale/after-hours data).
         if price is None or not math.isfinite(price):
             log.warning(f"  {t['sym']}: no valid price (got {price}) — skipping, no exit")
+            continue
+        # Sanity guard: never act on a grossly implausible price (data error,
+        # wrong ticker, split artefact). A real swing position is never below
+        # 1/5 or above 5x its entry in a way we should trade on blindly.
+        if t["entry"] and (price < t["entry"] * 0.2 or price > t["entry"] * 5):
+            log.warning(f"  {t['sym']}: implausible price Rs.{price:.2f} vs entry Rs.{t['entry']:.2f} — skipping, no exit")
             continue
         # Update days held
         try:
