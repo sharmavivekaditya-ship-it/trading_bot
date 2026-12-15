@@ -193,7 +193,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       market_regime=None, stall_ema_key="ema5",
                       stall_gate_atr=0.75, squeeze_entry=False,
                       sqz_max=0.03, sqz_lookback=3, entry_mode="discount",
-                      sqz_tight=True, sqz_score_bonus=False, min_adr=0.0):
+                      sqz_tight=True, sqz_score_bonus=False, min_adr=0.0,
+                      max_ext=0.0):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -334,6 +335,10 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                         e5s = ind[sym]["ema5"]
                         if not (i >= 1 and e5s[i] > e5s[i-1]):
                             continue
+                    if max_ext > 0:
+                        e21v = ind[sym]["ema21"][i]
+                        if e21v > 0 and (price - e21v) / e21v * 100.0 > max_ext:
+                            continue   # already ran - too far above its base
                     atr_val = atr_at(h, l, c, i, ATR_PERIOD)
                     if not atr_val or atr_val <= 0: continue
                     score = adxv
@@ -1255,6 +1260,111 @@ def adr_focus():
     print("  across the sweep and in BOTH samples. Compare each line to 'no ADR filter'.")
 
 
+def tight_focus():
+    """Test a TIGHT squeeze (EMAs within ~1%) with relaxed momentum context so it
+    still gets trades. A real coil is low-ADX, so strict ADX>20 fights it.
+    Run: python3 backtest.py tight  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    print()
+    print("Tight-squeeze test, squeeze entry + regime50, stop1.5/tgt3.0.")
+    print("OOS %s -> %s, %d symbols" % (split.date(), all_dates[-1].date(), len(data)))
+
+    def run(smax, wkrsi, adx):
+        P = dict(DEFAULT_PARAMS)
+        P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 3.0
+        P["WEEKLY_RSI_MIN"] = wkrsi; P["MIN_ADX"] = adx
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=split, exit_mode="atr",
+            trail_mode="none", use_target=True, stall_exit=False,
+            pos_slope_entry=False, market_regime=regime,
+            squeeze_entry=True, sqz_max=smax, sqz_lookback=3,
+            entry_mode="squeeze", sqz_tight=True, min_adr=2.0)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-30s   (no trades)" % tag); return
+        print("  %-30s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    for smax in [0.005, 0.01, 0.015, 0.02]:
+        print(); print("=" * 80)
+        print("SQUEEZE <= %.1f%% (relax context to keep trades)" % (smax * 100))
+        print("=" * 80)
+        line("strict  (wRSI>60, ADX>20)", run(smax, 60, 20))
+        line("relaxed (wRSI>50, ADX>15)", run(smax, 50, 15))
+        line("loose   (wRSI>45, ADX>10)", run(smax, 45, 10))
+        line("coil    (wRSI>45, ADX>0)",  run(smax, 45, 0))
+
+    print(); print("=" * 80); print("READ"); print("=" * 80)
+    print("  Tighter squeeze = fewer setups (watch n). Relaxing wRSI/ADX adds trades.")
+    print("  A true coil has LOW ADX, so 'loose'/'coil' rows matter most at <=1%.")
+    print("  Need PF > ~1.1 AND enough n (~40+) to trust. If even the loosest 1% row")
+    print("  can't clear ~30 trades, 1% is too tight for the Nifty 500 - I'll say so.")
+
+
+
+def ext_focus():
+    """Test an EXTENSION cap: reject entries where price has already run too far
+    above its EMA21 (the move already happened). On the live squeeze config.
+    Run: python3 backtest.py ext  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 3.0
+    print()
+    print("Live squeeze (5%/lb3) + regime50 + ADR2, stop1.5/tgt3.0.")
+    print("OOS %s -> %s, %d symbols" % (split.date(), all_dates[-1].date(), len(data)))
+
+    def run(mx, d_from="OOS", d_to=None):
+        df_ = split if d_from == "OOS" else d_from
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=df_, date_to=d_to,
+            exit_mode="atr", trail_mode="none", use_target=True, stall_exit=False,
+            pos_slope_entry=False, market_regime=regime, squeeze_entry=True,
+            sqz_max=0.05, sqz_lookback=3, entry_mode="squeeze", sqz_tight=True,
+            min_adr=2.0, max_ext=mx)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-26s   (no trades)" % tag); return
+        print("  %-26s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print(); print("=" * 80)
+    print("EXTENSION CAP SWEEP (reject if price already > X%% above EMA21), OOS")
+    print("=" * 80)
+    for mx in [0.0, 4.0, 6.0, 8.0, 10.0, 12.0]:
+        line(("no cap" if mx == 0 else "price <= EMA21 +%.0f%%" % mx), run(mx))
+
+    print(); print("=" * 80)
+    print("IN-SAMPLE vs OOS at the tightest cap that keeps trades")
+    print("=" * 80)
+    line("in-sample +6%", run(6.0, d_from=None, d_to=split))
+    line("out-of-sample +6%", run(6.0, d_from="OOS"))
+
+    print(); print("=" * 80); print("READ"); print("=" * 80)
+    print("  Lower cap = only buy stocks still near their base (not yet run).")
+    print("  Want higher win-rate/PF than 'no cap' WITHOUT gutting n, holding in both")
+    print("  samples. This is the right fix for 'already ran' - not a tighter EMA spread.")
+
+
+
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if arg == "trail":
@@ -1273,5 +1383,9 @@ if __name__ == "__main__":
         sqzexit_focus()
     elif arg == "adr":
         adr_focus()
+    elif arg == "tight":
+        tight_focus()
+    elif arg == "ext":
+        ext_focus()
     else:
         main()
