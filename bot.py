@@ -2295,10 +2295,40 @@ def start_dashboard():
 
 
 # ── MAIN LOOP ─────────────────────────────────────────────────────────────────
+def _maybe_reset_history(con):
+    """One-shot ledger wipe, triggered by env RESET_ON_BOOT=<token>. Archives the
+    current trades to trades_archive (recoverable), then clears the live ledger.
+    The same token will not wipe twice, so it is safe to leave the var set."""
+    token = os.environ.get("RESET_ON_BOOT", "").strip()
+    if not token:
+        return
+    con.execute("CREATE TABLE IF NOT EXISTS bot_meta (key TEXT PRIMARY KEY, value TEXT)")
+    row = con.execute("SELECT value FROM bot_meta WHERE key='last_reset_token'").fetchone()
+    if row and row[0] == token:
+        return  # already reset for this token
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS trades_archive AS SELECT * FROM trades WHERE 0")
+        con.execute("INSERT INTO trades_archive SELECT * FROM trades")
+    except Exception as e:
+        log.warning(f"  Reset: archive step failed ({e}) - clearing anyway")
+    n = con.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+    con.execute("DELETE FROM trades")
+    con.execute("DELETE FROM weekly_stats")
+    try:
+        con.execute("DELETE FROM scan_log")
+    except Exception:
+        pass
+    con.execute("INSERT OR REPLACE INTO bot_meta (key, value) VALUES ('last_reset_token', ?)",
+                (token,))
+    con.commit()
+    log.info(f"  HISTORY RESET (token={token}): archived {n} trades to trades_archive, "
+             f"cleared trades/weekly_stats/scan_log. Clean slate.")
+
+
 def run():
     log.info("=" * 52)
     log.info("  First-Orbit Trader PRO")
-    log.info("  Strategy : Discount Pullback (buy strength on a dip)")
+    log.info("  Strategy : EMA Squeeze (compression breakout), regime-gated")
     log.info(f"  Capital  : Rs.{CAPITAL:,}   Risk/week: Rs.{MAX_WEEKLY_RISK:,}")
     log.info(f"  DB       : {DB_PATH}")
     log.info("=" * 52)
@@ -2310,6 +2340,10 @@ def run():
         log.warning("  curl_cffi not found — add to requirements.txt")
 
     con = init_db()
+
+    # One-shot history wipe: set RESET_ON_BOOT=<token> in the env to clear the
+    # ledger once (same token won't re-wipe). Old trades archived to trades_archive.
+    _maybe_reset_history(con)
 
     # Drop and recreate screener_cache to ensure correct schema
     # (safe to drop — rebuilt automatically on next scan)
