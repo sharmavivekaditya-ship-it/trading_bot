@@ -88,6 +88,7 @@ DEFAULT_PARAMS = {
 }
 ATR_PERIOD     = 14
 MIN_DAYS_DIV   = 2
+SQZ_SCORE_BONUS = 10.0  # ranking bonus for compressed-and-expanding setups
 RISK_PER_TRADE = 800
 MAX_OPEN       = 5
 CAPITAL        = 100_000
@@ -191,7 +192,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       stall_exit=False, pos_slope_entry=False,
                       market_regime=None, stall_ema_key="ema5",
                       stall_gate_atr=0.75, squeeze_entry=False,
-                      sqz_max=0.03, sqz_lookback=3):
+                      sqz_max=0.03, sqz_lookback=3, entry_mode="discount",
+                      sqz_tight=True, sqz_score_bonus=False, min_adr=0.0):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -302,29 +304,41 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                     if wrsi < WK_MIN_P: continue
                     e9, e21, e50 = ema_at(c, 9, i), ema_at(c, 21, i), ema_at(c, 50, i)
                     if not (e9 > e21 > e50): continue
-                    if adx_at(h, l, c, i, ATR_PERIOD) < MIN_ADX_P: continue
+                    adxv = adx_at(h, l, c, i, ATR_PERIOD)
+                    if adxv < MIN_ADX_P: continue
+                    if min_adr > 0:
+                        adr_i = ind[sym]["adr"][i] if i < len(ind[sym]["adr"]) else np.nan
+                        if np.isnan(adr_i) or adr_i < min_adr:
+                            continue
                     mid = ind[sym]["midline"].iloc[i]
                     if np.isnan(mid): continue
                     prev_close = c[i-1]
-                    if not (prev_close < mid and price > prev_close and price >= mid):
-                        continue
+                    pullback_ok = (prev_close < mid and price > prev_close and price >= mid)
+                    # Squeeze trigger: 9-vs-50 spread positive, wider than sqz_lookback
+                    # bars ago (compression now expanding), and <= sqz_max if tight.
+                    e9a = ind[sym]["ema9"]; e50a = ind[sym]["ema50"]
+                    k = sqz_lookback; sqz_ok = False
+                    if i >= k and e50a[i] > 0 and e50a[i-k] > 0:
+                        sqz_now  = (e9a[i]   - e50a[i])   / e50a[i]
+                        sqz_prev = (e9a[i-k] - e50a[i-k]) / e50a[i-k]
+                        tight = (sqz_now <= sqz_max) if sqz_tight else True
+                        sqz_ok = (sqz_now > 0 and sqz_now > sqz_prev and tight)
+                    if entry_mode == "squeeze":
+                        if not sqz_ok: continue
+                    elif entry_mode == "either":
+                        if not (pullback_ok or sqz_ok): continue
+                    else:  # "discount" (default)
+                        if not pullback_ok: continue
+                        if squeeze_entry and not sqz_ok: continue
                     if pos_slope_entry:
                         e5s = ind[sym]["ema5"]
                         if not (i >= 1 and e5s[i] > e5s[i-1]):
                             continue
-                    if squeeze_entry:
-                        e9a = ind[sym]["ema9"]; e50a = ind[sym]["ema50"]
-                        k = sqz_lookback
-                        if i < k or e50a[i] <= 0 or e50a[i-k] <= 0:
-                            continue
-                        spread_now  = (e9a[i]   - e50a[i])   / e50a[i]
-                        spread_prev = (e9a[i-k] - e50a[i-k]) / e50a[i-k]
-                        # EMAs stacked & still CLOSE (<= sqz_max) but DIVERGING now
-                        if not (0 < spread_now <= sqz_max and spread_now > spread_prev):
-                            continue
                     atr_val = atr_at(h, l, c, i, ATR_PERIOD)
                     if not atr_val or atr_val <= 0: continue
-                    score = adx_at(h, l, c, i, ATR_PERIOD)
+                    score = adxv
+                    if sqz_score_bonus and sqz_ok:
+                        score += SQZ_SCORE_BONUS
                     candidates.append((score, sym, i, price, atr_val))
                 else:  # rsi baseline
                     if np.isnan(mrsi): continue
@@ -395,6 +409,7 @@ def build_indicators(data):
             "ema9": pd.Series(c).ewm(span=9, adjust=False).mean().values,
             "ema21": pd.Series(c).ewm(span=21, adjust=False).mean().values,
             "ema50": pd.Series(c).ewm(span=50, adjust=False).mean().values,
+            "adr": (((df["High"] / df["Low"]).rolling(20).mean() - 1.0) * 100.0).values,
             "drsi": rsi_series(c, 14),
             "wrsi": weekly_rsi_aligned(df),
             "mrsi": monthly_rsi_aligned(df),
@@ -987,6 +1002,259 @@ def squeeze_focus():
     print("  error bars. Judge each line against 'live config (no squeeze)', not alone.")
 
 
+def squeeze2_focus():
+    """Make the EMA-compression idea LESS selective: test it as the entry TRIGGER
+    (not a filter on the pullback), expansion-only, as a union, and as a ranking
+    bonus. Run: python3 backtest.py squeeze2  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    print()
+    print("OOS %s -> %s, %d symbols" % (split.date(), all_dates[-1].date(), len(data)))
+
+    def run(mode="discount", sqz=False, smax=0.03, lb=3, tight=True, bonus=False):
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=split, exit_mode="atr",
+            trail_mode="none", use_target=True, stall_exit=True,
+            pos_slope_entry=True, market_regime=regime,
+            squeeze_entry=sqz, sqz_max=smax, sqz_lookback=lb,
+            entry_mode=mode, sqz_tight=tight, sqz_score_bonus=bonus)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-40s   (no trades)" % tag); return
+        print("  %-40s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print(); print("=" * 84)
+    print("MAKING THE COMPRESSION IDEA LESS SELECTIVE (all on stall + slope + regime)")
+    print("=" * 84)
+    line("baseline: discount entry", run())
+    print("  -- squeeze AS the entry trigger (drops the pullback requirement) --")
+    for smax in [0.03, 0.05, 0.08]:
+        line("squeeze-trigger tight %.0f%%" % (smax * 100), run(mode="squeeze", sqz=True, smax=smax))
+    line("squeeze-trigger expansion-only", run(mode="squeeze", sqz=True, tight=False))
+    print("  -- union: take EITHER a pullback OR a squeeze --")
+    for smax in [0.04, 0.06]:
+        line("discount OR squeeze %.0f%%" % (smax * 100), run(mode="either", sqz=True, smax=smax))
+    print("  -- squeeze as a ranking BONUS (keeps all discount trades) --")
+    line("discount + squeeze score-bonus", run(bonus=True))
+
+    print(); print("=" * 84); print("READ"); print("=" * 84)
+    print("  Compare every line to 'baseline: discount entry'. A real win must beat its")
+    print("  PF AND its return WITHOUT collapsing n - high PF at tiny n is still noise.")
+    print("  squeeze-trigger = enter on compression->expansion instead of the pullback.")
+    print("  OR = widest net (most trades). score-bonus = same trades, squeeze ranked first.")
+
+
+def sqzrobust_focus():
+    """Full robustness gauntlet for the squeeze-TRIGGER entry (compression ->
+    expansion replacing the pullback) - the candidate that beat baseline. Sweeps
+    lookback, sqz_max, regime MA, in- vs out-of-sample, and components.
+    Run: python3 backtest.py sqzrobust  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    print()
+    print("Split %s | in-sample %s->%s | OOS %s->%s | %d symbols" % (
+        split.date(), all_dates[0].date(), split.date(),
+        split.date(), all_dates[-1].date(), len(data)))
+
+    def run(ma=50, smax=0.05, lb=3, stall=True, slope=True, d_from="OOS", d_to=None):
+        df_ = split if d_from == "OOS" else d_from
+        mr = _regime_map(idx_close, ma) if (ma and idx_close is not None) else None
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=df_, date_to=d_to,
+            exit_mode="atr", trail_mode="none", use_target=True,
+            stall_exit=stall, pos_slope_entry=slope, market_regime=mr,
+            squeeze_entry=True, sqz_max=smax, sqz_lookback=lb,
+            entry_mode="squeeze", sqz_tight=True)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-32s   (no trades)" % tag); return
+        print("  %-32s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print(); print("=" * 82)
+    print("1) LOOKBACK SWEEP  (squeeze-trigger, sqz_max=5%, regime=50, OOS)")
+    print("=" * 82)
+    for lb in [1, 2, 3, 5, 8]:
+        line("lookback %d" % lb, run(lb=lb))
+
+    print(); print("=" * 82)
+    print("2) SQZ_MAX SWEEP  (squeeze-trigger, lookback=3, regime=50, OOS)")
+    print("=" * 82)
+    for smax in [0.03, 0.04, 0.05, 0.06, 0.08]:
+        line("sqz_max %.0f%%" % (smax * 100), run(smax=smax))
+
+    print(); print("=" * 82)
+    print("3) REGIME MA BAND  (squeeze-trigger 5%/lb3; is 50 special?)")
+    print("=" * 82)
+    for ma in [0, 40, 50, 60, 100, 200]:
+        line("no regime" if ma == 0 else "Nifty > %dDMA" % ma, run(ma=ma))
+
+    print(); print("=" * 82)
+    print("4) IN-SAMPLE vs OUT-OF-SAMPLE  (squeeze-trigger 5%/lb3/regime50)")
+    print("=" * 82)
+    line("in-sample (train half)", run(d_from=None, d_to=split))
+    line("out-of-sample (test half)", run(d_from="OOS"))
+
+    print(); print("=" * 82)
+    print("5) COMPONENT CHECK  (squeeze-trigger 5%/lb3, OOS)")
+    print("=" * 82)
+    line("squeeze + stall + slope + regime", run())
+    line("  drop regime", run(ma=0))
+    line("  drop stall (RSI exit back)", run(stall=False))
+    line("  drop slope", run(slope=False))
+
+    print(); print("=" * 82); print("READ"); print("=" * 82)
+    print("  To wire it in, I want: PF > ~1.2 across the lookback AND sqz_max bands (not")
+    print("  one cell), the regime band holding, and IN-SAMPLE and OOS BOTH green. If")
+    print("  in-sample is strong but OOS weak -> overfit. ~80 trades: error bars are real.")
+
+
+def sqzexit_focus():
+    """Design the EXIT for the squeeze-trigger entry: fixed TP/SL grid, stall, and
+    trailing variants, OOS + in-sample, to pick the full strategy's exits.
+    Run: python3 backtest.py sqzexit  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    print()
+    print("Squeeze entry (5%%/lb3) + regime50, no slope. OOS %s -> %s, %d symbols" % (
+        split.date(), all_dates[-1].date(), len(data)))
+
+    def run(stop=1.5, tgt=2.5, stall=True, trail="none", use_tgt=True,
+            d_from="OOS", d_to=None):
+        df_ = split if d_from == "OOS" else d_from
+        P2 = dict(DEFAULT_PARAMS); P2["ATR_STOP_MULT"] = stop; P2["ATR_TARGET_MULT"] = tgt
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P2, date_from=df_, date_to=d_to,
+            exit_mode="atr", trail_mode=trail, use_target=use_tgt,
+            stall_exit=stall, pos_slope_entry=False, market_regime=regime,
+            squeeze_entry=True, sqz_max=0.05, sqz_lookback=3,
+            entry_mode="squeeze", sqz_tight=True)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-34s   (no trades)" % tag); return
+        print("  %-34s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print(); print("=" * 82)
+    print("1) EXIT TYPE  (stop 1.5 / target 2.5 base)")
+    print("=" * 82)
+    line("stall + target (current)", run(stall=True, trail="none", use_tgt=True))
+    line("target only (no stall)", run(stall=False, trail="none", use_tgt=True))
+    line("trail 1xATR, no target", run(stall=False, trail="trail", use_tgt=False))
+    line("chandelier 2xATR, no target", run(stall=False, trail="atr_trail", use_tgt=False))
+    line("breakeven + target", run(stall=False, trail="breakeven", use_tgt=True))
+    line("stall + trail 1xATR + target", run(stall=True, trail="trail", use_tgt=True))
+
+    print(); print("=" * 82)
+    print("2) TARGET WIDTH  (stop 1.5, target only, no stall)")
+    print("=" * 82)
+    for tgt in [2.0, 2.5, 3.0, 3.5]:
+        line("target %.1fxATR" % tgt, run(stop=1.5, tgt=tgt, stall=False, use_tgt=True))
+
+    print(); print("=" * 82)
+    print("3) STOP WIDTH  (target 2.5, target only, no stall)")
+    print("=" * 82)
+    for stop in [1.0, 1.5, 2.0]:
+        line("stop %.1fxATR" % stop, run(stop=stop, tgt=2.5, stall=False, use_tgt=True))
+
+    print(); print("=" * 82)
+    print("4) STALL + wider target  (stop 1.5)")
+    print("=" * 82)
+    for tgt in [2.5, 3.0, 3.5]:
+        line("stall + target %.1f" % tgt, run(stop=1.5, tgt=tgt, stall=True))
+
+    print(); print("=" * 82)
+    print("5) IN-SAMPLE vs OOS  (stall + 1.5/2.5 - the current pick)")
+    print("=" * 82)
+    line("in-sample (train half)", run(stall=True, d_from=None, d_to=split))
+    line("out-of-sample (test half)", run(stall=True, d_from="OOS"))
+
+    print(); print("=" * 82); print("READ"); print("=" * 82)
+    print("  Pick the exit by: good PF/return with LOW drawdown across a BAND (not one")
+    print("  cell), in-sample and OOS both green. Trailing failed for the pullback entry -")
+    print("  this checks whether the momentum (squeeze) entry likes it better.")
+
+
+def adr_focus():
+    """Test an ADR% (avg daily range) >= threshold filter on the squeeze strategy -
+    'only high-movement stocks'. Run: python3 backtest.py adr  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 3.0
+    print()
+    print("Squeeze 5%%/lb3 + regime50, stop1.5/tgt3.0. OOS %s -> %s, %d symbols" % (
+        split.date(), all_dates[-1].date(), len(data)))
+
+    def run(adr=0.0, d_from="OOS", d_to=None):
+        df_ = split if d_from == "OOS" else d_from
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=df_, date_to=d_to,
+            exit_mode="atr", trail_mode="none", use_target=True,
+            stall_exit=False, pos_slope_entry=False, market_regime=regime,
+            squeeze_entry=True, sqz_max=0.05, sqz_lookback=3,
+            entry_mode="squeeze", sqz_tight=True, min_adr=adr)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-22s   (no trades)" % tag); return
+        print("  %-22s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print(); print("=" * 78)
+    print("ADR% FILTER SWEEP (high-movement stocks only), OOS")
+    print("=" * 78)
+    for a in [0.0, 2.0, 3.0, 3.5, 4.0, 5.0]:
+        line(("no ADR filter" if a == 0 else "ADR >= %.1f%%" % a), run(adr=a))
+
+    print(); print("=" * 78)
+    print("IN-SAMPLE vs OOS at ADR >= 3.5%")
+    print("=" * 78)
+    line("in-sample (train)", run(adr=3.5, d_from=None, d_to=split))
+    line("out-of-sample (test)", run(adr=3.5, d_from="OOS"))
+
+    print(); print("=" * 78); print("READ"); print("=" * 78)
+    print("  ADR% = avg daily High/Low range over 20 days. Higher threshold = fewer,")
+    print("  higher-movement stocks. Want better PF/return WITHOUT collapsing n, holding")
+    print("  across the sweep and in BOTH samples. Compare each line to 'no ADR filter'.")
+
+
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if arg == "trail":
@@ -997,5 +1265,13 @@ if __name__ == "__main__":
         robustness()
     elif arg == "squeeze":
         squeeze_focus()
+    elif arg == "squeeze2":
+        squeeze2_focus()
+    elif arg == "sqzrobust":
+        sqzrobust_focus()
+    elif arg == "sqzexit":
+        sqzexit_focus()
+    elif arg == "adr":
+        adr_focus()
     else:
         main()
