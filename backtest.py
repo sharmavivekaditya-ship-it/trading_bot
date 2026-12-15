@@ -190,7 +190,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       trail_mode="none", use_target=True,
                       stall_exit=False, pos_slope_entry=False,
                       market_regime=None, stall_ema_key="ema5",
-                      stall_gate_atr=0.75):
+                      stall_gate_atr=0.75, squeeze_entry=False,
+                      sqz_max=0.03, sqz_lookback=3):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -311,6 +312,16 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                         e5s = ind[sym]["ema5"]
                         if not (i >= 1 and e5s[i] > e5s[i-1]):
                             continue
+                    if squeeze_entry:
+                        e9a = ind[sym]["ema9"]; e50a = ind[sym]["ema50"]
+                        k = sqz_lookback
+                        if i < k or e50a[i] <= 0 or e50a[i-k] <= 0:
+                            continue
+                        spread_now  = (e9a[i]   - e50a[i])   / e50a[i]
+                        spread_prev = (e9a[i-k] - e50a[i-k]) / e50a[i-k]
+                        # EMAs stacked & still CLOSE (<= sqz_max) but DIVERGING now
+                        if not (0 < spread_now <= sqz_max and spread_now > spread_prev):
+                            continue
                     atr_val = atr_at(h, l, c, i, ATR_PERIOD)
                     if not atr_val or atr_val <= 0: continue
                     score = adx_at(h, l, c, i, ATR_PERIOD)
@@ -381,6 +392,9 @@ def build_indicators(data):
             "ema5": pd.Series(c).ewm(span=5, adjust=False).mean().values,
             "ema8": pd.Series(c).ewm(span=8, adjust=False).mean().values,
             "ema10": pd.Series(c).ewm(span=10, adjust=False).mean().values,
+            "ema9": pd.Series(c).ewm(span=9, adjust=False).mean().values,
+            "ema21": pd.Series(c).ewm(span=21, adjust=False).mean().values,
+            "ema50": pd.Series(c).ewm(span=50, adjust=False).mean().values,
             "drsi": rsi_series(c, 14),
             "wrsi": weekly_rsi_aligned(df),
             "mrsi": monthly_rsi_aligned(df),
@@ -914,6 +928,65 @@ def robustness():
     print("  ~60-100 trades per cell: wide error bars. Survivorship-biased, one regime.")
 
 
+def squeeze_focus():
+    """Test an EMA-compression/expansion entry filter on top of the live config
+    (stall+slope+regime). Run: python3 backtest.py squeeze  ('fresh' to refetch)."""
+    force = len(sys.argv) > 2 and sys.argv[2] == "fresh"
+    data = _load_or_fetch(force=force)
+    if len(data) < 30:
+        print("Not enough data - aborting."); sys.exit(1)
+    print("Building indicators..."); ind = build_indicators(data)
+    all_dates = sorted(set().union(*[set(df.index) for df in data.values()]))
+    split = all_dates[int(len(all_dates) * 0.66)]
+    idx_close = _fetch_index_close(force=force)
+    regime = _regime_map(idx_close, 50) if idx_close is not None else None
+    P = dict(DEFAULT_PARAMS); P["ATR_STOP_MULT"] = 1.5; P["ATR_TARGET_MULT"] = 2.5
+    print()
+    print("OOS %s -> %s, %d symbols" % (split.date(), all_dates[-1].date(), len(data)))
+
+    def run(sqz=False, smax=0.03, lb=3):
+        closed, eq = backtest_strategy(
+            data, ind, "discount", P, date_from=split, exit_mode="atr",
+            trail_mode="none", use_target=True, stall_exit=True,
+            pos_slope_entry=True, market_regime=regime,
+            squeeze_entry=sqz, sqz_max=smax, sqz_lookback=lb)
+        return metrics(closed, eq)
+
+    def line(tag, m):
+        if not m:
+            print("  %-30s   (no trades)" % tag); return
+        print("  %-30s PF %5.2f  win %5.1f  ret %+7.1f  maxDD %6.1f  n %4d" % (
+            tag, m["pf"], m["win_rate"], m["ret_pct"], m["max_dd"], m["trades"]))
+
+    print()
+    print("=" * 78)
+    print("EMA-SQUEEZE ENTRY on top of live config (stall + slope + regime)")
+    print("=" * 78)
+    line("live config (no squeeze)", run(sqz=False))
+    line("+ squeeze 3%/lb3", run(sqz=True, smax=0.03, lb=3))
+
+    print()
+    print("=" * 78)
+    print("SQZ_MAX SWEEP (how 'close' the EMAs must be; lookback=3)")
+    print("=" * 78)
+    for smax in [0.02, 0.03, 0.04, 0.05]:
+        line("sqz_max %.0f%%" % (smax * 100), run(sqz=True, smax=smax, lb=3))
+
+    print()
+    print("=" * 78)
+    print("LOOKBACK SWEEP (bars to measure divergence; sqz_max=3%)")
+    print("=" * 78)
+    for lb in [1, 3, 5]:
+        line("lookback %d bars" % lb, run(sqz=True, smax=0.03, lb=lb))
+
+    print()
+    print("=" * 78); print("READ"); print("=" * 78)
+    print("  Squeeze = EMAs stacked, still within sqz_max of each other, and the")
+    print("  9-vs-50 spread WIDER than 'lookback' bars ago (compression now expanding).")
+    print("  It is an extra filter so it CUTS trade count - watch n. Fewer trades = wider")
+    print("  error bars. Judge each line against 'live config (no squeeze)', not alone.")
+
+
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if arg == "trail":
@@ -922,5 +995,7 @@ if __name__ == "__main__":
         stall_focus()
     elif arg == "robust":
         robustness()
+    elif arg == "squeeze":
+        squeeze_focus()
     else:
         main()
