@@ -80,14 +80,15 @@ DAILY_RSI_EXIT   = 52          # exit: daily RSI fade
 WEEKLY_RSI_EXIT  = 52          # exit: weekly RSI fade
 ATR_PERIOD       = 14
 ATR_STOP_MULT    = 1.5         # stop   = entry - 1.5*ATR
-ATR_TARGET_MULT  = 2.5         # target = entry + 2.5*ATR  (R:R 1.67)
+ATR_TARGET_MULT  = 3.0         # target = entry + 3.0*ATR  (R:R 2.0)
 MIN_ADX          = 20.0        # entry: min trend strength (ADX)
 DIV_LOOKBACK     = 10          # bars for divergence detection
 MIN_DAYS_DIV     = 2           # min days held before divergence can trigger
 
 # ── Validated additions (backtested OOS: PF ~1.1-1.27 vs 0.76 before) ──────────
-STALL_EMA        = 5           # exit: fast EMA for the momentum-stall profit-take
-STALL_GATE_ATR   = 0.75        # exit: min profit (in ATR) before stall can fire
+SQZ_MAX          = 0.05        # entry: max 9-vs-50 EMA spread to still count "tight"
+SQZ_LOOKBACK     = 3           # entry: bars back to measure the spread widening
+MIN_ADR          = 2.0         # entry: min ADR% (avg daily range) - skip non-movers
 REGIME_MA        = 50          # entry: only open new trades when index > this SMA
 REGIME_SYMBOL    = "^NSEI"     # market-regime index (Nifty 50)
 
@@ -460,57 +461,60 @@ def screen(sym, cache_cutoff, con):
                 else:
                     # ── DISCOUNT STRATEGY: buy strength on a pullback ──────────
                     # Backtested +37.9%/3y vs −24.4% for the old momentum-now entry.
-                    # Keep momentum CONTEXT, but trigger entry on a prior-week
-                    # midline pullback that is resuming upward.
+                    # Keep momentum CONTEXT; trigger on EMA compression that is
+                    # starting to expand (see the SQUEEZE block below).
                     d_rsi = rsi(c, RSI_PERIOD)
                     drsi_val = float(d_rsi[-1]) if d_rsi else 0.0
                     wrsi_val = weekly_rsi(sym)
-                    ema9  = float(pd.Series(c).ewm(span=9,  adjust=False).mean().iloc[-1])
+                    e9s  = pd.Series(c).ewm(span=9,  adjust=False).mean()
+                    e50s = pd.Series(c).ewm(span=50, adjust=False).mean()
+                    ema9  = float(e9s.iloc[-1])
                     ema21 = float(pd.Series(c).ewm(span=21, adjust=False).mean().iloc[-1])
-                    ema50 = float(pd.Series(c).ewm(span=50, adjust=False).mean().iloc[-1])
-                    _e5 = pd.Series(c).ewm(span=5, adjust=False).mean()
-                    ema5_rising = len(_e5) >= 2 and float(_e5.iloc[-1]) > float(_e5.iloc[-2])
+                    ema50 = float(e50s.iloc[-1])
                     adx_val = adx(h, lo, c, ATR_PERIOD)
+                    try:
+                        adr_pct = float(((df["High"] / df["Low"]).tail(20).mean() - 1.0) * 100.0)
+                    except Exception:
+                        adr_pct = 0.0
 
-                    # 1) MOMENTUM CONTEXT — confirmed uptrend
+                    # 1) MOMENTUM CONTEXT — confirmed uptrend, with real movement
                     if wrsi_val < WEEKLY_RSI_MIN:
                         reject = f"weekly_rsi_low({wrsi_val:.0f})"
                     elif not (ema9 > ema21 > ema50):
                         reject = "ema_not_stacked"
                     elif adx_val < MIN_ADX:
                         reject = f"weak_trend_adx({adx_val:.0f})"
+                    elif adr_pct < MIN_ADR:
+                        reject = f"low_adr({adr_pct:.1f})"
                     else:
-                        # 2) DISCOUNT + RESUMPTION — prior-week midline pullback
-                        mid, pw_hi, pw_lo = prev_week_midline(df)
-                        prev_close = float(c[-2]) if len(c) >= 2 else price
-                        if mid is None:
-                            reject = "no_week_range"
-                        elif not (prev_close < mid):
-                            reject = "no_pullback"        # not in discount half
-                        elif not (price > prev_close):
-                            reject = "not_turning_up"      # not resuming yet
-                        elif not (price >= mid):
-                            reject = "below_midline"       # hasn't reclaimed midline
-                        elif not ema5_rising:
-                            reject = "slope_flat"          # positive-slope entry gate (EMA5 rising)
+                        # 2) SQUEEZE TRIGGER — EMAs coiled (tight) and now expanding
+                        if len(c) <= SQZ_LOOKBACK or ema50 <= 0:
+                            reject = "no_history"
                         else:
-                            atr_val = atr(h, lo, c, ATR_PERIOD)
-                            if not atr_val or atr_val <= 0:
-                                reject = "atr_error"
+                            e9_prev  = float(e9s.iloc[-1 - SQZ_LOOKBACK])
+                            e50_prev = float(e50s.iloc[-1 - SQZ_LOOKBACK])
+                            spread_now  = (ema9 - ema50) / ema50
+                            spread_prev = ((e9_prev - e50_prev) / e50_prev
+                                           if e50_prev > 0 else spread_now)
+                            if not (0 < spread_now <= SQZ_MAX):
+                                reject = f"not_tight({spread_now*100:.1f}pct)"
+                            elif not (spread_now > spread_prev):
+                                reject = "not_expanding"
                             else:
-                                entry   = round(price, 2)
-                                sl      = round(entry - ATR_STOP_MULT * atr_val, 2)
-                                target  = round(entry + ATR_TARGET_MULT * atr_val, 2)
-                                if (target - entry) < (entry - sl) * 1.4:
-                                    reject = "poor_rr"
+                                atr_val = atr(h, lo, c, ATR_PERIOD)
+                                if not atr_val or atr_val <= 0:
+                                    reject = "atr_error"
                                 else:
-                                    # Rank by trend strength + market-cap heft +
-                                    # how deep the pullback was before it turned.
-                                    adx_score   = min(20.0, adx_val)              # max 20
-                                    mcap_score  = min(15, (mcap / 100_000) * 4)   # max 15
-                                    depth       = (mid - prev_close) / mid * 100 if mid else 0
-                                    depth_bonus = min(5.0, depth)                 # max 5
-                                    score = round(adx_score + mcap_score + depth_bonus, 1)
+                                    entry   = round(price, 2)
+                                    sl      = round(entry - ATR_STOP_MULT * atr_val, 2)
+                                    target  = round(entry + ATR_TARGET_MULT * atr_val, 2)
+                                    if (target - entry) < (entry - sl) * 1.4:
+                                        reject = "poor_rr"
+                                    else:
+                                        adx_score   = min(20.0, adx_val)
+                                        mcap_score  = min(15, (mcap / 100_000) * 4)
+                                        tight_bonus = min(5.0, (SQZ_MAX - spread_now) / SQZ_MAX * 5.0)
+                                        score = round(adx_score + mcap_score + tight_bonus, 1)
                         # Only cache+return a setup if NO reject fired.
                         if not reject:
                             con.execute("""
@@ -674,25 +678,9 @@ def manage_positions(con):
             reason = "TARGET_HIT"
         if not reason and price <= t["sl"]:
             reason = "HARD_STOP"
-        # STALL exit — validated momentum-stall profit-take replacing the old
-        # RSI-fade and divergence exits. Once up >= STALL_GATE_ATR*ATR, exit when
-        # price closes below its fast (STALL_EMA-day) EMA ("growth is slowing").
-        # ATR is backed out of the stop distance so no extra state is needed.
-        if not reason:
-            try:
-                atr_est = (t["entry"] - t["sl"]) / ATR_STOP_MULT if t["sl"] else 0.0
-                if atr_est > 0 and (price - t["entry"]) >= STALL_GATE_ATR * atr_est:
-                    dfe = yf.Ticker(t["sym"] + ".NS").history(
-                        period="30d", interval="1d", timeout=8, auto_adjust=True)
-                    if len(dfe) >= STALL_EMA + 1:
-                        ema_fast = float(pd.Series(dfe["Close"].values).ewm(
-                            span=STALL_EMA, adjust=False).mean().iloc[-1])
-                        if math.isfinite(ema_fast) and price < ema_fast:
-                            reason = f"STALL(px<EMA{STALL_EMA})"
-            except Exception:
-                pass
-        # Swing mode: carry positions across days. Exit only on a real signal
-        # (hard stop, target, or momentum stall). No time-based cap.
+        # Squeeze strategy exits on a hard stop or the fixed target ONLY - no
+        # stall, RSI or trailing (all underperformed this entry out-of-sample).
+        # Swing mode: carry positions across days; no time-based cap.
         if reason:
             pnl    = round((price - t["entry"]) * (t["qty"] or 1), 2)
             status = "win" if pnl > 0 else "loss"
@@ -1283,9 +1271,9 @@ body{background:var(--bg);color:var(--t1);font-family:var(--sans);min-height:100
   <span class="sc">Weekly RSI &gt; 60</span>
   <span class="sc">EMA 9&gt;21&gt;50 · ADX&gt;20</span>
   <span class="sc">MCap &gt; Rs.20,000 Cr</span>
-  <span class="sc">Buy below week-midline, turning up (market risk-on)</span>
-  <span class="sc">TGT 2.5×ATR · Stop 1.5×ATR</span>
-  <span class="sc">Exit: Momentum stall (EMA5)</span>
+  <span class="sc">EMA squeeze: coiled then expanding (risk-on)</span>
+  <span class="sc">TGT 3.0×ATR · Stop 1.5×ATR</span>
+  <span class="sc">Exit: Target 3.0x / Stop 1.5x ATR</span>
   <span class="sc">Top 5 · Nifty 500</span>
 </div>
 
