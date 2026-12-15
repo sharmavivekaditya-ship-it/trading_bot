@@ -89,6 +89,7 @@ MIN_DAYS_DIV     = 2           # min days held before divergence can trigger
 SQZ_MAX          = 0.05        # entry: max 9-vs-50 EMA spread to still count "tight"
 SQZ_LOOKBACK     = 3           # entry: bars back to measure the spread widening
 MIN_ADR          = 2.0         # entry: min ADR% (avg daily range) - skip non-movers
+MAX_EXT          = 6.0         # entry: max % price can be above EMA21 (don't chase)
 REGIME_MA        = 50          # entry: only open new trades when index > this SMA
 REGIME_SYMBOL    = "^NSEI"     # market-regime index (Nifty 50)
 
@@ -500,6 +501,8 @@ def screen(sym, cache_cutoff, con):
                                 reject = f"not_tight({spread_now*100:.1f}pct)"
                             elif not (spread_now > spread_prev):
                                 reject = "not_expanding"
+                            elif ema21 > 0 and (price - ema21) / ema21 * 100.0 > MAX_EXT:
+                                reject = f"too_extended({(price - ema21) / ema21 * 100:.0f}pct)"
                             else:
                                 atr_val = atr(h, lo, c, ATR_PERIOD)
                                 if not atr_val or atr_val <= 0:
@@ -1267,7 +1270,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--sans);min-height:100
 <!-- STRATEGY STRIP -->
 <div class="strat">
   <span class="strat-lbl">Strategy</span>
-  <span class="sc hi">DISCOUNT PULLBACK</span>
+  <span class="sc hi">EMA SQUEEZE</span>
   <span class="sc">Weekly RSI &gt; 60</span>
   <span class="sc">EMA 9&gt;21&gt;50 · ADX&gt;20</span>
   <span class="sc">MCap &gt; Rs.20,000 Cr</span>
@@ -1331,7 +1334,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--sans);min-height:100
       <span class="col-badge cb-open" id="pos-badge">0 / 5</span>
     </div>
     <div class="pos-wrap" id="pos-list">
-      <div class="empty">◎<br>No open positions<br><span style="font-size:11px">Scanning Nifty 500 for discount setups</span></div>
+      <div class="empty">◎<br>No open positions<br><span style="font-size:11px">Scanning Nifty 500 for squeeze setups</span></div>
     </div>
     <div class="risk-section">
       <div class="risk-lbl">
@@ -1572,7 +1575,7 @@ async function refresh(){
   // Open positions
   const pl=document.getElementById('pos-list');
   if(!open.length){
-    pl.innerHTML='<div class="empty">◎<br>No open positions<br><span style="font-size:11px">Scanning Nifty 500 for discount setups</span></div>';
+    pl.innerHTML='<div class="empty">◎<br>No open positions<br><span style="font-size:11px">Scanning Nifty 500 for squeeze setups</span></div>';
   }else{
     pl.innerHTML=open.map(t=>{
       const u=t.unrealised||0,lp=t.last_price||t.entry;
