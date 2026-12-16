@@ -2,17 +2,17 @@
 First-Orbit Trader PRO — NSE Swing Trading Bot
 Pure algorithmic, no AI API required.
 
-STRATEGY : Pullback-in-Uptrend (buy strength on a discount)
-ENTRY    : Weekly RSI > 60  AND  EMA9>21>50  AND  ADX(14) > 20   (uptrend context)
-           AND  price pulled back below prior-week midline, now turning up & reclaiming it
+STRATEGY : EMA Squeeze (compression breakout), regime-gated
+ENTRY    : Weekly RSI > 60, EMA9>21>50, ADX(14) > 20, ADR >= 2%   (uptrend context)
+           AND 9-vs-50 EMA spread tight (<= 5%) and widening, price <= EMA21 + 6%
+           AND Nifty 50 above its 50-day average (no new entries otherwise)
 STOP     : Entry - 1.5 x ATR(14)
-TARGET   : Entry + 2.5 x ATR(14)    (R:R 1.67, out-of-sample best on Nifty500)
-EXIT     : Target hit (2.5xATR) | Daily RSI < 52 | Weekly RSI < 52 | Divergence | Hard stop
-SIZE     : qty = Rs.800 / (entry - stop)
+TARGET   : Entry + 3.0 x ATR(14)
+EXIT     : Target | Stop | Stall (up >= 0.75xATR and closing below the 5-day EMA)
+SIZE     : qty = risk per trade / (entry - stop)
 SCAN     : Two-pass — collect ALL setups across Nifty 500, rank by score, trade TOP 5 only
 HOLD     : Swing — carry across days, no intraday square-off
-UNIVERSE : Nifty 500 (covers ~95% of NSE market cap)
-BACKTEST : discount +38.9%/3y PF 1.28; target 3xATR validated out-of-sample PF 1.20
+MODE     : PAPER unless FIRST_ORBIT_LIVE=1. Live execution is in live.py; see GOING_LIVE.md.
 """
 
 import time, sqlite3, os, logging, io, math
@@ -48,15 +48,21 @@ import pandas as pd
 import numpy as np
 from flask import Flask, jsonify, render_template_string
 import threading
+import live
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-CAPITAL          = 100_000
-MAX_WEEKLY_RISK  = 3_000
-RISK_PER_TRADE   = 800
+# Sizing can be overridden from the environment (e.g. to start live small)
+# without touching code: BOT_CAPITAL, BOT_WEEKLY_RISK, BOT_RISK_PER_TRADE.
+CAPITAL          = int(float(os.environ.get("BOT_CAPITAL", 100_000)))
+MAX_WEEKLY_RISK  = int(float(os.environ.get("BOT_WEEKLY_RISK", 3_000)))
+RISK_PER_TRADE   = int(float(os.environ.get("BOT_RISK_PER_TRADE", 800)))
 
 # ── EXECUTION MODE ────────────────────────────────────────────────────────────
 # LIVE_MODE stays False until: (1) Kite app created, (2) DDPI mandate cleared,
 # (3) static-IP hosting in place, (4) real signal-exit track record exists.
+# Real orders are placed ONLY when FIRST_ORBIT_LIVE=1. See GOING_LIVE.md.
+#   FIRST_ORBIT_HALT=1  -> live: stop opening new positions (exits still run)
+#   DASH_PASSWORD=...   -> password on the dashboard and the close button
 LIVE_MODE        = os.environ.get("FIRST_ORBIT_LIVE", "0") == "1"
 KITE_API_KEY     = os.environ.get("KITE_API_KEY", "")
 KITE_ACCESS_TOKEN= os.environ.get("KITE_ACCESS_TOKEN", "")
@@ -192,8 +198,9 @@ def _save_token(token):
     try:
         con = sqlite3.connect(DB_PATH)
         con.execute("CREATE TABLE IF NOT EXISTS kite_session (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT, created_at TEXT)")
+        # Stored in IST: the Kite token dies around 6 AM IST the next morning.
         con.execute("INSERT OR REPLACE INTO kite_session (id, token, created_at) VALUES (1, ?, ?)",
-                    (token, datetime.now().isoformat()))
+                    (token, ist_now().isoformat()))
         con.commit(); con.close()
     except Exception as e:
         log.error(f"  Token save failed: {e}")
@@ -209,81 +216,46 @@ def _get_saved_token():
         # Token invalid after 6 AM IST the day after creation
         created_dt = datetime.fromisoformat(created)
         expiry = (created_dt + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)
-        if datetime.now() > expiry:
+        if ist_now() > expiry:
             return None  # stale — needs morning re-auth
         return token
     except Exception:
         return None
 
 
+def _clear_token():
+    """Kite said the session is dead — forget it so the dashboard asks for login."""
+    global _ENV_TOKEN_DEAD
+    _ENV_TOKEN_DEAD = True
+    try:
+        con = sqlite3.connect(DB_PATH)
+        con.execute("DELETE FROM kite_session WHERE id=1")
+        con.commit(); con.close()
+    except Exception:
+        pass
+
+_ENV_TOKEN_DEAD = False
+
+def _live_token():
+    t = _get_saved_token()
+    if t:
+        return t
+    return None if _ENV_TOKEN_DEAD else (KITE_ACCESS_TOKEN or None)
+
+
 class Broker:
+    """Paper: fills are simulated at the price given. Live: real Kite orders via
+    live.LiveBroker (real fills, broker-side stops, reconciliation)."""
     def __init__(self):
         self.live = LIVE_MODE
-        self.kite = None
+        self.lb   = None
         if self.live:
-            try:
-                from kiteconnect import KiteConnect
-                token = _get_saved_token() or KITE_ACCESS_TOKEN
-                if not token:
-                    raise RuntimeError("No Kite access token — authenticate via dashboard button first")
-                self.kite = KiteConnect(api_key=KITE_API_KEY)
-                self.kite.set_access_token(token)
-                log.info("  Broker: LIVE mode — Kite Connect active")
-            except Exception as e:
-                log.error(f"  Broker: Kite init failed ({e}) — refusing to trade live")
-                # Fail safe: if live init fails, do NOT silently fall back to paper
-                # and do NOT trade. Raise so the operator notices.
-                raise
+            # No token at boot is normal (it expires every morning): the bot
+            # starts, shows LOGIN NEEDED, and trades only after Authenticate.
+            self.lb = live.LiveBroker(KITE_API_KEY, _live_token, _clear_token)
+            log.info("  Broker: LIVE mode — REAL orders via Kite Connect")
         else:
             log.info("  Broker: PAPER mode — simulated fills, no real orders")
-
-    def _refresh_token(self):
-        """Pull the latest token saved by the morning Authenticate button."""
-        if not self.live:
-            return True
-        token = _get_saved_token()
-        if not token:
-            return False
-        try:
-            self.kite.set_access_token(token)
-            return True
-        except Exception:
-            return False
-
-    def place_buy(self, sym, qty, price):
-        """Place a BUY. Paper: returns simulated fill. Live: real CNC market order."""
-        if not self.live:
-            return {"status": "PAPER_FILL", "sym": sym, "qty": qty, "price": price}
-        if not self._refresh_token():
-            return {"status": "NO_TOKEN", "sym": sym, "note": "re-authenticate via dashboard"}
-        # LIVE — real order. CNC = delivery (for swing holds).
-        order_id = self.kite.place_order(
-            variety=self.kite.VARIETY_REGULAR,
-            exchange=self.kite.EXCHANGE_NSE,
-            tradingsymbol=sym,
-            transaction_type=self.kite.TRANSACTION_TYPE_BUY,
-            quantity=qty,
-            product=self.kite.PRODUCT_CNC,
-            order_type=self.kite.ORDER_TYPE_MARKET,
-        )
-        return {"status": "LIVE_PLACED", "order_id": order_id, "sym": sym, "qty": qty}
-
-    def place_sell(self, sym, qty, price):
-        """Place a SELL. Paper: simulated. Live: real CNC market sell (needs DDPI)."""
-        if not self.live:
-            return {"status": "PAPER_FILL", "sym": sym, "qty": qty, "price": price}
-        if not self._refresh_token():
-            return {"status": "NO_TOKEN", "sym": sym, "note": "re-authenticate via dashboard"}
-        order_id = self.kite.place_order(
-            variety=self.kite.VARIETY_REGULAR,
-            exchange=self.kite.EXCHANGE_NSE,
-            tradingsymbol=sym,
-            transaction_type=self.kite.TRANSACTION_TYPE_SELL,
-            quantity=qty,
-            product=self.kite.PRODUCT_CNC,
-            order_type=self.kite.ORDER_TYPE_MARKET,
-        )
-        return {"status": "LIVE_PLACED", "order_id": order_id, "sym": sym, "qty": qty}
 
     def mode_label(self):
         return "LIVE" if self.live else "PAPER"
@@ -599,6 +571,88 @@ def market_risk_on():
     return on
 
 
+# ── OPEN / CLOSE (single path for paper and live) ────────────────────────────
+_close_lock = threading.RLock()
+
+def week_start():
+    return (date.today() - timedelta(days=date.today().weekday())).isoformat()
+
+def open_trade(con, sym, qty, entry, sl, target, rr, score):
+    """Open a position. Paper: simulated fill at `entry`. Live: real order, and
+    the ledger records the actual fill price and quantity.
+    Returns (ok, qty, entry, risk)."""
+    if broker.live:
+        # Real money: the signal may be up to an hour old (screener cache).
+        # Re-check the price now and skip if it has moved more than 1%.
+        try:
+            h = yf.Ticker(sym + ".NS").history(period="1d", interval="1m", timeout=6, auto_adjust=True)
+            now_px = float(h["Close"].iloc[-1]) if h is not None and len(h) > 0 else None
+        except Exception:
+            now_px = None
+        if not now_px or not math.isfinite(now_px):
+            log.warning(f"  LIVE BUY {sym} skipped — no fresh price to confirm the signal")
+            return False, 0, entry, 0.0
+        if abs(now_px / entry - 1) > 0.01 or now_px <= sl:
+            log.info(f"  LIVE BUY {sym} skipped — price moved since signal (Rs.{entry} -> Rs.{now_px:.2f})")
+            return False, 0, entry, 0.0
+        r = broker.lb.open_position(con, sym, qty, entry, sl, target, rr, score)
+        if not r.get("ok"):
+            log.error(f"  LIVE BUY {sym} not done — {r.get('note')}")
+            return False, 0, entry, 0.0
+        return True, r["qty"], r["price"], r["risk"]
+    risk = round(qty * abs(entry - sl), 2)
+    try:
+        con.execute("""
+            INSERT INTO trades
+            (id,sym,direction,entry,sl,target,qty,risk_amt,target_gain,rr,score,
+             status,pnl,days_held,opened_at,exit_reason)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'open',0,0,?,?)
+        """, (f"{sym}_{int(time.time())}", sym, "BUY",
+              entry, sl, target, qty, risk,
+              round(qty * abs(entry - target), 2),
+              rr, score, datetime.now().isoformat(), ""))
+        con.commit()
+    except sqlite3.IntegrityError:
+        log.warning(f"  {sym}: already has an open position — skipping duplicate buy")
+        return False, 0, entry, 0.0
+    return True, qty, entry, risk
+
+def book_close(con, tid, price, pnl, reason, count_risk=True):
+    """Write a closed trade to the ledger and the weekly stats."""
+    status = "win" if pnl > 0 else "loss"
+    con.execute(
+        "UPDATE trades SET status=?,pnl=?,closed_at=?,exit_reason=? WHERE id=?",
+        (status, pnl, datetime.now().isoformat(), reason, tid)
+    )
+    ws = week_start()
+    con.execute("INSERT OR IGNORE INTO weekly_stats VALUES (?,0,0,0,0,0)", (ws,))
+    con.execute(
+        "UPDATE weekly_stats SET pnl=pnl+?,risk_used=risk_used+?,"
+        "wins=wins+?,losses=losses+? WHERE week_start=?",
+        (pnl, abs(pnl) if (pnl < 0 and count_risk) else 0,
+         1 if pnl > 0 else 0, 0 if pnl > 0 else 1, ws)
+    )
+    con.commit()
+    return status
+
+def close_trade(con, t, price, reason, count_risk=True):
+    """Close an open position. Paper books at `price`. Live sells for real and
+    books the actual fill. Returns dict(closed, price, pnl, status, note)."""
+    with _close_lock:
+        still = con.execute("SELECT status, qty FROM trades WHERE id=?", (t["id"],)).fetchone()
+        if not still or still[0] != "open":
+            return {"closed": False, "note": "already closed"}
+        qty = still[1] or 1
+        if broker.live:
+            r = broker.lb.close_position(con, dict(t, qty=qty), price, reason)
+            if not r.get("closed"):
+                return {"closed": False, "note": r.get("note", "")}
+            price, pnl, reason = r["price"], r["pnl"], r["reason"]
+        else:
+            pnl = round((price - t["entry"]) * qty, 2)
+        status = book_close(con, t["id"], price, pnl, reason, count_risk)
+        return {"closed": True, "price": price, "pnl": pnl, "status": status, "note": ""}
+
 def manage_positions(con):
     cols = ["id","sym","direction","entry","sl","target","qty",
             "risk_amt","target_gain","rr","score","status","pnl",
@@ -704,28 +758,13 @@ def manage_positions(con):
                 pass
         # Swing mode: carry positions across days; no time-based cap.
         if reason:
-            pnl    = round((price - t["entry"]) * (t["qty"] or 1), 2)
-            status = "win" if pnl > 0 else "loss"
-            # Route exit through broker — paper simulates, live places real Kite sell
-            fill = broker.place_sell(t["sym"], t["qty"] or 1, price)
-            if broker.live and fill.get("status") != "LIVE_PLACED":
-                log.error(f"  LIVE SELL {t['sym']} failed — position still open. Fill: {fill}")
+            # One path for paper and live: live sells for real and books the
+            # actual fill; if the sell does not complete the trade stays open.
+            res = close_trade(con, t, price, reason)
+            if not res["closed"]:
+                log.error(f"  {t['sym']}: exit [{reason}] not completed — {res['note']} — still open")
                 continue
-            con.execute(
-                "UPDATE trades SET status=?,pnl=?,closed_at=?,exit_reason=? WHERE id=?",
-                (status, pnl, datetime.now().isoformat(), reason, t["id"])
-            )
-            con.commit()
-            ws = (date.today() - timedelta(days=date.today().weekday())).isoformat()
-            con.execute("INSERT OR IGNORE INTO weekly_stats VALUES (?,0,0,0,0,0)", (ws,))
-            con.execute(
-                "UPDATE weekly_stats SET pnl=pnl+?,risk_used=risk_used+?,"
-                "wins=wins+?,losses=losses+? WHERE week_start=?",
-                (pnl, abs(pnl) if pnl < 0 else 0,
-                 1 if pnl > 0 else 0, 0 if pnl > 0 else 1, ws)
-            )
-            con.commit()
-            log.info(f"  CLOSED {t['sym']} [{reason}] @ Rs.{price:.2f}  P&L Rs.{pnl:+.2f}")
+            log.info(f"  CLOSED {t['sym']} [{reason}] @ Rs.{res['price']:.2f}  P&L Rs.{res['pnl']:+.2f}")
         else:
             unreal = round((price - t["entry"]) * (t["qty"] or 1), 0)
             log.info(f"  HOLD {t['sym']} @ Rs.{price:.2f}  "
@@ -796,26 +835,11 @@ def quick_replace(con, slots_needed):
             qty = int(free_cash / entry)
         if qty < 1:
             continue
-        actual_risk = round(qty * rp, 2)
         rr          = round(ATR_TARGET_MULT / ATR_STOP_MULT, 2)
-        # Route through broker — paper simulates, live places real Kite order
-        fill = broker.place_buy(sym, qty, entry)
-        if broker.live and fill.get("status") != "LIVE_PLACED":
-            log.error(f"  LIVE BUY {sym} failed — skipping. Fill: {fill}")
-            continue
-        try:
-            con.execute("""
-                INSERT INTO trades
-                (id,sym,direction,entry,sl,target,qty,risk_amt,target_gain,rr,score,
-                 status,pnl,days_held,opened_at,exit_reason)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,'open',0,0,?,?)
-            """, (f"{sym}_{int(time.time())}", sym, "BUY",
-                  entry, sl, target, qty, actual_risk,
-                  round(qty * abs(entry - target), 2),
-                  rr, score, datetime.now().isoformat(), ""))
-            con.commit()
-        except sqlite3.IntegrityError:
-            log.warning(f"  {sym}: already has an open position — skipping duplicate buy")
+        # Paper simulates at `entry`; live places a real order and returns the
+        # actual fill (qty and price can differ from what was asked).
+        ok, qty, entry, actual_risk = open_trade(con, sym, qty, entry, sl, target, rr, score)
+        if not ok:
             continue
         risk_left -= actual_risk
         free_cash -= qty * entry
@@ -927,31 +951,11 @@ def scan_and_trade(universe, con):
         if qty < 1:
             log.info(f"  SKIP {s['sym']} — insufficient free cash (Rs.{free_cash:.0f})")
             continue
-        actual_risk = round(qty * rp, 2)
-        # Route through broker — paper simulates, live places real Kite order
-        fill = broker.place_buy(s["sym"], qty, s["entry"])
-        if broker.live and fill.get("status") != "LIVE_PLACED":
-            log.error(f"  LIVE BUY {s['sym']} failed — skipping. Fill: {fill}")
+        ok, qty, fill_px, actual_risk = open_trade(
+            con, s["sym"], qty, s["entry"], s["sl"], s["target"], s["rr"], s["score"])
+        if not ok:
             continue
-        try:
-            con.execute("""
-                INSERT INTO trades
-                (id,sym,direction,entry,sl,target,qty,risk_amt,target_gain,rr,score,
-                 status,pnl,days_held,opened_at,exit_reason)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,'open',0,0,?,?)
-            """, (
-                f"{s['sym']}_{int(time.time())}",
-                s["sym"], "BUY",
-                s["entry"], s["sl"], s["target"],
-                qty, actual_risk,
-                round(qty * abs(s["entry"] - s["target"]), 2),
-                s["rr"], s["score"],
-                datetime.now().isoformat(), ""
-            ))
-            con.commit()
-        except sqlite3.IntegrityError:
-            log.warning(f"  {s['sym']}: already has an open position — skipping duplicate buy")
-            continue
+        s["entry"] = fill_px
         risk_left -= actual_risk
         free_cash -= qty * s["entry"]
         placed    += 1
@@ -1513,6 +1517,13 @@ async function refresh(){
     d=await(await fetch('/api/status')).json();
     const dot=document.getElementById('dot');
     dot.style.background='var(--green)';dot.style.boxShadow='0 0 5px var(--green)';
+    {let lb=document.getElementById('live-banner');const L=d.live;let msg='';
+      if(L){if(!L.authed)msg='KITE LOGIN NEEDED — no buying or selling by the bot until you press AUTHENTICATE. Stops at Zerodha stay active.';
+        else if(Object.keys(L.mismatch||{}).length)msg='CHECK ZERODHA — '+Object.entries(L.mismatch).map(([k,v])=>k+': '+v).join(' | ');
+        else if(!L.can_buy)msg='NEW BUYS PAUSED — '+L.blocked;
+        if((L.unprotected||[]).length)msg+=(msg?'  ·  ':'')+'NO BROKER STOP ON: '+L.unprotected.join(', ');}
+      if(msg){if(!lb){lb=document.createElement('div');lb.id='live-banner';lb.style.cssText='background:#7f1d1d;color:#fff;padding:10px 16px;font:600 12px monospace;text-align:center';document.body.prepend(lb);}lb.textContent=msg;}
+      else if(lb){lb.remove();}}
     if(d.mode){const mc=document.getElementById('mode-chip');if(mc){mc.textContent=d.mode+' MODE';if(d.mode==='LIVE'){mc.style.color='var(--red)';mc.style.borderColor='var(--rbr)';mc.style.background='var(--rbg)';}}}
     const kb=document.getElementById('kite-btn');if(kb){if(d.kite_authed){kb.textContent='✓ KITE AUTHED';kb.style.color='var(--green)';kb.style.borderColor='var(--gbr)';kb.style.background='var(--gbg)';}else{kb.textContent='⚿ AUTHENTICATE';kb.style.color='var(--amber)';kb.style.borderColor='rgba(245,158,11,.3)';kb.style.background='var(--abg)';}}
   }catch(e){
@@ -1746,6 +1757,25 @@ ANALYTICS_HTML = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="UTF-
 
 def start_dashboard():
     app = Flask(__name__)
+    from flask import request, Response
+    import hmac
+
+    @app.before_request
+    def _guard():
+        """Password on everything except the health checks, when DASH_PASSWORD
+        is set. In live mode with no password, the close button is refused."""
+        if request.path in ("/health", "/ping"):
+            return None
+        pw = os.environ.get("DASH_PASSWORD", "")
+        if not pw:
+            if LIVE_MODE and request.method == "POST":
+                return jsonify({"error": "Set DASH_PASSWORD to use this in live mode"}), 403
+            return None
+        a = request.authorization
+        if a and a.password is not None and hmac.compare_digest(a.password, pw):
+            return None
+        return Response("Login required", 401,
+                        {"WWW-Authenticate": 'Basic realm="First-Orbit"'})
 
     @app.route("/")
     def index():
@@ -1779,7 +1809,7 @@ def start_dashboard():
                 f'<h2 style="color:#10b981">Kite Connect — Login</h2>'
                 f'<p>Click below to authorise. After login, Kite redirects back and we exchange the token.</p>'
                 f'<p><a href="{url}" style="color:#60a5fa">→ Log in to Kite</a></p>'
-                f'<p style="color:#4a5a7a;font-size:12px">Bot stays in PAPER mode regardless. This only verifies auth works.</p>'
+                f'<p style="color:#4a5a7a;font-size:12px">Current mode: {broker.mode_label()}. Logging in does not change the mode.</p>'
                 f'</body></html>')
 
     @app.route("/kite/callback")
@@ -1798,15 +1828,17 @@ def start_dashboard():
             data = kc.generate_session(request_token, api_secret=api_secret)
             access_token = data["access_token"]
             _save_token(access_token)  # persist so the running bot uses it today
+            global _ENV_TOKEN_DEAD
+            _ENV_TOKEN_DEAD = False
             # Show it so the operator can set it as KITE_ACCESS_TOKEN env var.
             # NOTE: token expires daily ~6 AM IST; must be regenerated.
             return (f'<html><body style="font-family:monospace;background:#0a0d12;color:#b0c0d8;padding:40px">'
                     f'<h2 style="color:#10b981">✓ Kite auth successful</h2>'
                     f'<p>Connection works. Access token generated (valid until ~6 AM IST tomorrow).</p>'
-                    f'<p style="color:#4a5a7a">Set this as <b>KITE_ACCESS_TOKEN</b> in Railway if/when you go live:</p>'
-                    f'<p style="background:#141926;padding:12px;border-radius:6px;word-break:break-all;color:#e8f0fa">{access_token}</p>'
-                    f'<p style="color:#f59e0b;font-size:12px">Bot is still in PAPER mode. No orders placed. '
-                    f'Live trading requires FIRST_ORBIT_LIVE=1 AND a cleared DDPI mandate.</p>'
+                    f'<p style="color:#4a5a7a">The bot has saved today\'s session. You can close this tab.</p>'
+                    f'<p style="color:#f59e0b;font-size:12px">Mode: <b>{broker.mode_label()}</b>. '
+                    + ('Real orders are ON.' if LIVE_MODE else 'No real orders are placed in paper mode.')
+                    + f'</p>'
                     f'</body></html>')
         except Exception as e:
             return (f'<html><body style="font-family:monospace;background:#0a0d12;color:#ef4444;padding:40px">'
@@ -2054,28 +2086,18 @@ def start_dashboard():
                 h = yf.Ticker(sym.upper() + ".NS").history(
                     period="1d", interval="1m", timeout=5, auto_adjust=True)
                 if h is not None and len(h) > 0:
-                    price = round(float(h["Close"].iloc[-1]), 2)
+                    lp = float(h["Close"].iloc[-1])
+                    if math.isfinite(lp):
+                        price = round(lp, 2)
             except Exception:
                 pass
-            qty   = qty or 1
-            pnl   = round((price - entry) * qty, 2)
-            status = "win" if pnl > 0 else "loss"
-            # Route through broker — paper simulates, live places real Kite sell
-            fill = broker.place_sell(sym.upper(), qty, price)
-            if broker.live and fill.get("status") != "LIVE_PLACED":
+            # Same close path as the bot: live sells for real and books the fill
+            res = close_trade(con2, {"id": tid, "sym": sym.upper(), "entry": entry, "qty": qty},
+                              price, "MANUAL_CLOSE", count_risk=False)
+            if not res["closed"]:
                 con2.close()
-                return jsonify({"error": f"Live sell failed for {sym}", "fill": fill}), 500
-            con2.execute(
-                "UPDATE trades SET status=?,pnl=?,closed_at=?,exit_reason=? WHERE id=?",
-                (status, pnl, datetime.now().isoformat(), "MANUAL_CLOSE", tid)
-            )
-            # Update weekly stats
-            ws2 = (date.today()-timedelta(days=date.today().weekday())).isoformat()
-            con2.execute("INSERT OR IGNORE INTO weekly_stats VALUES (?,0,0,0,0,0)",(ws2,))
-            con2.execute(
-                "UPDATE weekly_stats SET pnl=pnl+?,wins=wins+?,losses=losses+? WHERE week_start=?",
-                (pnl, 1 if pnl>0 else 0, 0 if pnl>0 else 1, ws2)
-            )
+                return jsonify({"error": f"Close not completed for {sym}: {res['note']}"}), 500
+            price, pnl, status = res["price"], res["pnl"], res["status"]
             # Invalidate screener cache — prevents immediate re-entry after manual close
             con2.execute("DELETE FROM screener_cache WHERE sym=?", (sym.upper(),))
             con2.commit()
@@ -2295,6 +2317,7 @@ def start_dashboard():
                 "indices": indices,
                 "mode":    broker.mode_label(),
                 "kite_authed": _get_saved_token() is not None,
+                "live":    broker.lb.status() if broker.live else None,
                 "time":    datetime.now().strftime("%H:%M:%S"),
             })
 
@@ -2366,6 +2389,19 @@ def run():
     # One-shot history wipe: set RESET_ON_BOOT=<token> in the env to clear the
     # ledger once (same token won't re-wipe). Old trades archived to trades_archive.
     _maybe_reset_history(con)
+
+    # Paper and real trades never mix: switching FIRST_ORBIT_LIVE archives the
+    # paper ledger (paper -> live) or hands real positions back (live -> paper).
+    def _px(sym):
+        h = yf.Ticker(sym + ".NS").history(period="1d", interval="1m", timeout=6, auto_adjust=True)
+        v = float(h["Close"].iloc[-1]) if h is not None and len(h) > 0 else None
+        return v if v and math.isfinite(v) else None
+    live.handle_mode_switch(con, LIVE_MODE, _px)
+    if LIVE_MODE:
+        log.warning("  *** LIVE MODE — REAL MONEY ***  capital Rs.%s  risk/trade Rs.%s  risk/week Rs.%s"
+                    % (f"{CAPITAL:,}", f"{RISK_PER_TRADE:,}", f"{MAX_WEEKLY_RISK:,}"))
+        if not os.environ.get("DASH_PASSWORD", ""):
+            log.warning("  DASH_PASSWORD not set — the dashboard close button is disabled in live mode")
 
     # Drop and recreate screener_cache to ensure correct schema
     # (safe to drop — rebuilt automatically on next scan)
@@ -2460,6 +2496,17 @@ def run():
         # Manage open positions — ONLY when market is open. No trading of any
         # kind after hours (after-hours prices are stale/nan and must never
         # trigger an exit or any order).
+        # Live only: bring the ledger in line with Zerodha first (a stop that
+        # fired at the broker, shares sold by hand, a missing broker stop).
+        if broker.live:
+            try:
+                broker.lb.reconcile(con, book_close)
+            except Exception as e:
+                log.error(f"  LIVE reconcile error: {e}")
+            ok_buy, why = broker.lb.can_buy()
+            if not ok_buy:
+                log.warning(f"  LIVE: new buys paused — {why}")
+
         if is_market_open():
             log.info("-- Position management")
             manage_positions(con)
@@ -2474,6 +2521,8 @@ def run():
 
         if not is_market_open():
             log.info(f"  NSE closed — opens in {fmt_time(secs_to_open())}")
+        elif broker.live and not broker.lb.can_buy()[0]:
+            pass  # reason already logged above; exits keep running
         elif stats["risk_used"] >= MAX_WEEKLY_RISK:
             log.warning("  Weekly risk limit reached — no new trades")
         elif open_cnt >= MAX_OPEN:
