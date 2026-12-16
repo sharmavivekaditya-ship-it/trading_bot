@@ -276,7 +276,14 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                     fire = moved and quiet and below_fast
                 elif stall_mode == "giveback":   # moved, gave back a share of the run
                     fire = moved and (p["peak"] - px) >= stall_giveback * (p["peak"] - entry)
-                if days_held >= 1 and fire:
+                if stall_mode == "ema_intraday" and days_held >= 1 and i >= 1:
+                    # Intraday version: the line is YESTERDAY's fast EMA; if price trades
+                    # below it during the day (and that level is >= gate*ATR in profit),
+                    # sell there - or at the open if the stock gaps below the line.
+                    line_ = ind[sym][stall_ema_key][i-1]
+                    if (not np.isnan(line_)) and (line_ - entry) >= stall_gate_atr * a and lo < line_:
+                        reason, exit_px = "STALL", min(ind[sym]["open"][i], line_)
+                elif days_held >= 1 and fire:
                     reason, exit_px = "STALL", px
             elif rsi_exit:
                 dr = ind[sym]["drsi"][i] if i < len(ind[sym]["drsi"]) else np.nan
@@ -423,7 +430,7 @@ def build_indicators(data):
         prev_hi = wk_hi.shift(1).reindex(df.index, method="ffill")
         prev_lo = wk_lo.shift(1).reindex(df.index, method="ffill")
         ind[sym] = {
-            "close": c, "high": h, "low": l,
+            "close": c, "high": h, "low": l, "open": df["Open"].values,
             "ema3": pd.Series(c).ewm(span=3, adjust=False).mean().values,
             "ema5": pd.Series(c).ewm(span=5, adjust=False).mean().values,
             "ema8": pd.Series(c).ewm(span=8, adjust=False).mean().values,
