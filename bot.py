@@ -90,6 +90,8 @@ SQZ_MAX          = 0.05        # entry: max 9-vs-50 EMA spread to still count "t
 SQZ_LOOKBACK     = 3           # entry: bars back to measure the spread widening
 MIN_ADR          = 2.0         # entry: min ADR% (avg daily range) - skip non-movers
 MAX_EXT          = 6.0         # entry: max % price can be above EMA21 (don't chase)
+STALL_EMA        = 5           # exit: fast EMA for the stall exit
+STALL_GATE_ATR   = 0.75        # exit: min open profit (in ATR) before stall can fire
 REGIME_MA        = 50          # entry: only open new trades when index > this SMA
 REGIME_SYMBOL    = "^NSEI"     # market-regime index (Nifty 50)
 
@@ -681,8 +683,25 @@ def manage_positions(con):
             reason = "TARGET_HIT"
         if not reason and price <= t["sl"]:
             reason = "HARD_STOP"
-        # Squeeze strategy exits on a hard stop or the fixed target ONLY - no
-        # stall, RSI or trailing (all underperformed this entry out-of-sample).
+        # STALL exit: once the trade is up >= STALL_GATE_ATR x ATR, exit when the
+        # day is closing below its STALL_EMA-day EMA. Checked only in the last
+        # half hour (15:00-15:30 IST) and never on the entry day, so it matches
+        # the end-of-day rule that was backtested.
+        if not reason and days >= 1 and ist_now().hour == 15:
+            try:
+                atr_est = (t["entry"] - t["sl"]) / ATR_STOP_MULT if t["sl"] else 0.0
+                if atr_est > 0 and (price - t["entry"]) >= STALL_GATE_ATR * atr_est:
+                    dfe = yf.Ticker(t["sym"] + ".NS").history(
+                        period="30d", interval="1d", timeout=8, auto_adjust=True)
+                    if len(dfe) >= STALL_EMA + 1:
+                        closes = [float(x) for x in dfe["Close"].values]
+                        closes[-1] = price
+                        ema_fast = float(pd.Series(closes).ewm(
+                            span=STALL_EMA, adjust=False).mean().iloc[-1])
+                        if math.isfinite(ema_fast) and price < ema_fast:
+                            reason = f"STALL(px<EMA{STALL_EMA})"
+            except Exception:
+                pass
         # Swing mode: carry positions across days; no time-based cap.
         if reason:
             pnl    = round((price - t["entry"]) * (t["qty"] or 1), 2)
@@ -1276,7 +1295,7 @@ body{background:var(--bg);color:var(--t1);font-family:var(--sans);min-height:100
   <span class="sc">MCap &gt; Rs.20,000 Cr</span>
   <span class="sc">EMA squeeze: coiled then expanding (risk-on)</span>
   <span class="sc">TGT 3.0×ATR · Stop 1.5×ATR</span>
-  <span class="sc">Exit: Target 3.0x / Stop 1.5x ATR</span>
+  <span class="sc">Exit: Target 3.0x / Stop 1.5x / Stall</span>
   <span class="sc">Top 5 · Nifty 500</span>
 </div>
 
