@@ -194,7 +194,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       stall_gate_atr=0.75, squeeze_entry=False,
                       sqz_max=0.03, sqz_lookback=3, entry_mode="discount",
                       sqz_tight=True, sqz_score_bonus=False, min_adr=0.0,
-                      max_ext=0.0):
+                      max_ext=0.0, stall_mode="ema", stall_move_atr=1.0,
+                      stall_bars=3, stall_giveback=0.5, rsi_exit=True):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -233,7 +234,10 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
             days_held = p["days"]; reason = None
 
             # ── Update trailing stop as the trade goes green (attacks give-back) ──
-            p["peak"] = max(p["peak"], hi)
+            if hi > p["peak"]:
+                p["peak"] = hi; p["since_peak"] = 0
+            else:
+                p["since_peak"] = p.get("since_peak", 0) + 1
             a = p["atr"]; entry = p["entry"]
             eff_sl = p["sl"]   # effective stop for this bar
             if trail_mode == "breakeven":
@@ -258,10 +262,23 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                 # loses the fast EMA ("growth is slowing"). No RSI exit here.
                 efast = (ind[sym][stall_ema_key][i]
                          if i < len(ind[sym][stall_ema_key]) else np.nan)
-                if (days_held >= 1 and (px - entry) >= stall_gate_atr * a
-                        and not np.isnan(efast) and px < efast):
+                below_fast = (not np.isnan(efast)) and px < efast
+                moved = (p["peak"] - entry) >= stall_move_atr * a
+                quiet = p.get("since_peak", 0) >= stall_bars
+                fire = False
+                if stall_mode == "ema":          # in profit now, lost the fast EMA
+                    fire = (px - entry) >= stall_gate_atr * a and below_fast
+                elif stall_mode == "ema_moved":  # HAS moved (by peak), lost fast EMA
+                    fire = moved and below_fast
+                elif stall_mode == "nohigh":     # moved, then no new high for N bars
+                    fire = moved and quiet
+                elif stall_mode == "nohigh_ema": # moved, no new high, and lost EMA
+                    fire = moved and quiet and below_fast
+                elif stall_mode == "giveback":   # moved, gave back a share of the run
+                    fire = moved and (p["peak"] - px) >= stall_giveback * (p["peak"] - entry)
+                if days_held >= 1 and fire:
                     reason, exit_px = "STALL", px
-            else:
+            elif rsi_exit:
                 dr = ind[sym]["drsi"][i] if i < len(ind[sym]["drsi"]) else np.nan
                 wr = ind[sym]["wrsi"].iloc[i] if i < len(ind[sym]["wrsi"]) else np.nan
                 if days_held >= 1 and not np.isnan(dr) and dr < D_EXIT_P:
