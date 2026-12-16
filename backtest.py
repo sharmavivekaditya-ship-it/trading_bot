@@ -195,7 +195,8 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                       sqz_max=0.03, sqz_lookback=3, entry_mode="discount",
                       sqz_tight=True, sqz_score_bonus=False, min_adr=0.0,
                       max_ext=0.0, stall_mode="ema", stall_move_atr=1.0,
-                      stall_bars=3, stall_giveback=0.5, rsi_exit=True):
+                      stall_bars=3, stall_giveback=0.5, rsi_exit=True,
+                      ema_set=(9, 21, 50), ext_ema_key="ema21"):
     """
     Walk every trading day. Portfolio-level: max MAX_OPEN concurrent positions.
     strategy='discount' → buy strength on prior-week-midline pullback + resumption
@@ -327,7 +328,11 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
 
                 if strategy == "discount":
                     if wrsi < WK_MIN_P: continue
-                    e9, e21, e50 = ema_at(c, 9, i), ema_at(c, 21, i), ema_at(c, 50, i)
+                    # ema_set = (fast, mid, slow): the stack and the squeeze spread
+                    # both use it. Default (9, 21, 50) is the live bot.
+                    _f, _m, _s = ema_set
+                    e9, e21, e50 = (ind[sym]["ema%d" % _f][i], ind[sym]["ema%d" % _m][i],
+                                    ind[sym]["ema%d" % _s][i])
                     if not (e9 > e21 > e50): continue
                     adxv = adx_at(h, l, c, i, ATR_PERIOD)
                     if adxv < MIN_ADX_P: continue
@@ -341,7 +346,7 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                     pullback_ok = (prev_close < mid and price > prev_close and price >= mid)
                     # Squeeze trigger: 9-vs-50 spread positive, wider than sqz_lookback
                     # bars ago (compression now expanding), and <= sqz_max if tight.
-                    e9a = ind[sym]["ema9"]; e50a = ind[sym]["ema50"]
+                    e9a = ind[sym]["ema%d" % _f]; e50a = ind[sym]["ema%d" % _s]
                     k = sqz_lookback; sqz_ok = False
                     if i >= k and e50a[i] > 0 and e50a[i-k] > 0:
                         sqz_now  = (e9a[i]   - e50a[i])   / e50a[i]
@@ -360,7 +365,7 @@ def backtest_strategy(data, ind, strategy="discount", params=None,
                         if not (i >= 1 and e5s[i] > e5s[i-1]):
                             continue
                     if max_ext > 0:
-                        e21v = ind[sym]["ema21"][i]
+                        e21v = ind[sym][ext_ema_key][i]
                         if e21v > 0 and (price - e21v) / e21v * 100.0 > max_ext:
                             continue   # already ran - too far above its base
                     atr_val = atr_at(h, l, c, i, ATR_PERIOD)
