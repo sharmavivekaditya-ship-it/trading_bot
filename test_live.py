@@ -372,6 +372,16 @@ def integration(live_mode):
     else:
         check("bot paper: open_trade simulated at signal price, no broker", ok and e == 100.0 and q == 10 and not k.book)
         check("bot paper: live module untouched", bot.broker.lb is None)
+    # stale signal: price has gapped away from the signal price -> no buy
+    px["BBB"] = 95.9
+    ok2, *_ = bot.open_trade(con, "BBB", 10, 100.0, 97.0, 106.0, 2.0, 7.0)
+    check("stale signal (gap) is skipped", not ok2 and not con.execute("SELECT 1 FROM trades WHERE sym='BBB'").fetchone())
+    px["BBB"] = 100.4
+    ok2, q2, e2, r2 = bot.open_trade(con, "BBB", 10, 100.0, 97.0, 106.0, 2.0, 7.0)
+    if not live_mode:
+        check("paper fills at the fresh price", ok2 and e2 == 100.4 and abs(r2 - 10 * 3.4) < 0.01)
+    con.execute("DELETE FROM trades WHERE sym='BBB'"); con.commit()
+    if live_mode: k.day.pop("BBB", None); k.fill_price = 100.2
     # target hit through the bot's own loop
     px["AAA"] = 106.5; k.fill_price = 106.3
     bot.manage_positions(con)

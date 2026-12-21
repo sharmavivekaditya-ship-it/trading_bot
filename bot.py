@@ -578,28 +578,32 @@ def week_start():
     return (date.today() - timedelta(days=date.today().weekday())).isoformat()
 
 def open_trade(con, sym, qty, entry, sl, target, rr, score):
-    """Open a position. Paper: simulated fill at `entry`. Live: real order, and
-    the ledger records the actual fill price and quantity.
+    """Open a position. Paper: simulated fill at the current price. Live: real
+    order, and the ledger records the actual fill price and quantity.
     Returns (ok, qty, entry, risk)."""
+    # The signal price can be stale: the screener cache is up to an hour old,
+    # and just after the open Yahoo's daily bar can still be the previous close.
+    # Re-check the price now, in paper and live alike, and skip the buy if it
+    # has moved more than 1% or is already at the stop. Paper then fills at the
+    # fresh price, so paper results match what a real order would have got.
+    try:
+        h = yf.Ticker(sym + ".NS").history(period="1d", interval="1m", timeout=6, auto_adjust=True)
+        now_px = float(h["Close"].iloc[-1]) if h is not None and len(h) > 0 else None
+    except Exception:
+        now_px = None
+    if not now_px or not math.isfinite(now_px):
+        log.warning(f"  BUY {sym} skipped — no fresh price to confirm the signal")
+        return False, 0, entry, 0.0
+    if abs(now_px / entry - 1) > 0.01 or now_px <= sl:
+        log.info(f"  BUY {sym} skipped — price moved since signal (Rs.{entry} -> Rs.{now_px:.2f})")
+        return False, 0, entry, 0.0
     if broker.live:
-        # Real money: the signal may be up to an hour old (screener cache).
-        # Re-check the price now and skip if it has moved more than 1%.
-        try:
-            h = yf.Ticker(sym + ".NS").history(period="1d", interval="1m", timeout=6, auto_adjust=True)
-            now_px = float(h["Close"].iloc[-1]) if h is not None and len(h) > 0 else None
-        except Exception:
-            now_px = None
-        if not now_px or not math.isfinite(now_px):
-            log.warning(f"  LIVE BUY {sym} skipped — no fresh price to confirm the signal")
-            return False, 0, entry, 0.0
-        if abs(now_px / entry - 1) > 0.01 or now_px <= sl:
-            log.info(f"  LIVE BUY {sym} skipped — price moved since signal (Rs.{entry} -> Rs.{now_px:.2f})")
-            return False, 0, entry, 0.0
         r = broker.lb.open_position(con, sym, qty, entry, sl, target, rr, score)
         if not r.get("ok"):
             log.error(f"  LIVE BUY {sym} not done — {r.get('note')}")
             return False, 0, entry, 0.0
         return True, r["qty"], r["price"], r["risk"]
+    entry = round(now_px, 2)          # paper fill at the price actually on screen
     risk = round(qty * abs(entry - sl), 2)
     try:
         con.execute("""
